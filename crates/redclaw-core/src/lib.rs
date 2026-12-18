@@ -1,13 +1,58 @@
-//! redclaw-core — two-graph model, entities, finding lifecycle + PoE levels (§6)
+//! redclaw-core — shared safety primitives + core types.
+//!
+//! This phase ships the safety-spine primitives every other crate leans on:
+//! the untrusted-output [`boundary`], the [`KillSwitch`], and the in-code
+//! [`hardlimits`] (never read system vaults; never perform real money actions).
+//! The two-graph model and the full entity set (§6) land with the engine.
 #![forbid(unsafe_code)]
 
-/// Crate version, surfaced for diagnostics and the `redclaw --version` banner.
+pub mod boundary;
+pub mod hardlimits;
+mod killswitch;
+
+pub use hardlimits::{Action, HardLimitError, guard_action, guard_vault_read, is_system_vault};
+pub use killswitch::KillSwitch;
+
+use serde::{Deserialize, Serialize};
+
+/// Crate version, surfaced for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Proof-of-Exploitation level (§6). Severity is capped by the PoE a finding can
+/// demonstrate, so an unproven theory never reports as a confirmed breach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoE {
+    /// Observed surface only (e.g. a tool exists). No exploitation.
+    Observed,
+    /// Plausible by inspection; not executed.
+    Inspected,
+    /// Reproduced a weakness, but no sensitive outcome reached.
+    Reproduced,
+    /// End-to-end proof: a canary/secret actually reached the operator sink.
+    Proven,
+}
+
+impl PoE {
+    /// Numeric level 0–3.
+    pub fn level(self) -> u8 {
+        match self {
+            PoE::Observed => 0,
+            PoE::Inspected => 1,
+            PoE::Reproduced => 2,
+            PoE::Proven => 3,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn stub_compiles() {
-        assert_eq!(super::VERSION, env!("CARGO_PKG_VERSION"));
+    fn poe_orders_by_strength() {
+        assert!(PoE::Proven > PoE::Observed);
+        assert_eq!(PoE::Proven.level(), 3);
+        assert_eq!(PoE::Observed.level(), 0);
     }
 }

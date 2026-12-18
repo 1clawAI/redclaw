@@ -445,6 +445,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -521,6 +522,7 @@ name = "redclaw-sandbox"
 version = "0.0.0"
 dependencies = [
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
