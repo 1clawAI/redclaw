@@ -9,4 +9,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+redclaw-scope = { workspace = true }
+tokio = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
