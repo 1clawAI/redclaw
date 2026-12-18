@@ -1,0 +1,16 @@
+[package]
+name = "redclaw-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+
+[[bin]]
+name = "redclaw"
+path = "src/main.rs"

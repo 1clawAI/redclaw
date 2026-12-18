@@ -1,0 +1,24 @@
+# cargo-deny config. Governs the licenses/advisories of our DEPENDENCIES.
+# RedClaw itself is AGPL-3.0; that does not appear here.
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive + weak-copyleft licenses acceptable in a dependency of an AGPL work.
+allow = [
+  "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib",
+  "Unicode-3.0", "Unicode-DFS-2016", "MPL-2.0", "CC0-1.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

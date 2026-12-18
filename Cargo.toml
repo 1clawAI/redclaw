@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-only"
+authors = ["1Claw Enterprises, Inc."]
+repository = "https://github.com/1clawAI/redclaw"
+publish = false
+
+[workspace.dependencies]
+# async + web
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+# data
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "postgres", "macros", "chrono", "uuid", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# tls / crypto
+rustls = "0.23"
+aes-gcm = "0.10"
+sha2 = "0.10"
+# observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# errors / cli / misc
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+# internal crates
+redclaw-core = { path = "crates/redclaw-core" }
+redclaw-scope = { path = "crates/redclaw-scope" }
+redclaw-sandbox = { path = "crates/redclaw-sandbox" }
+redclaw-egress = { path = "crates/redclaw-egress" }
+redclaw-evidence = { path = "crates/redclaw-evidence" }
+redclaw-store = { path = "crates/redclaw-store" }
+redclaw-provider = { path = "crates/redclaw-provider" }
+redclaw-engine = { path = "crates/redclaw-engine" }
+redclaw-sast = { path = "crates/redclaw-sast" }
+redclaw-dast = { path = "crates/redclaw-dast" }
+redclaw-agentred = { path = "crates/redclaw-agentred" }
+redclaw-oneclaw = { path = "crates/redclaw-oneclaw" }
+redclaw-report = { path = "crates/redclaw-report" }
+redclaw-plugin = { path = "crates/redclaw-plugin" }
+
+[profile.release]
+strip = true
+lto = "thin"
