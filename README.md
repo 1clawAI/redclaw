@@ -39,6 +39,10 @@ cargo build --workspace
 cargo test --workspace
 ```
 
+See [`SELF-HOSTING.md`](SELF-HOSTING.md) to build and run RedClaw yourself (the
+`scan` / `demo` / `engage` commands, the container image, CI, and the AGPL §13
+obligation if you expose it as a network service).
+
 ## License
 
 [AGPL-3.0-only](LICENSE). Contributions require the [CLA](CLA.md). If you run a
