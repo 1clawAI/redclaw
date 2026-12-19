@@ -45,6 +45,10 @@ pub trait StorageBackend {
 }
 
 /// SQLite-backed store with AES-256-GCM evidence encryption.
+///
+/// Cheap to clone: the pool is reference-counted, so clones share one database
+/// (and, for `sqlite::memory:`, the same in-memory data).
+#[derive(Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
     cipher: Aes256Gcm,

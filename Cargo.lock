@@ -1122,7 +1122,14 @@ dependencies = [
 name = "redclaw-engine"
 version = "0.0.0"
 dependencies = [
+ "redclaw-core",
+ "redclaw-scope",
+ "redclaw-store",
+ "serde",
+ "serde_json",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
