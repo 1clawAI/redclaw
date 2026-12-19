@@ -95,3 +95,35 @@ pub enum AuthzError {
     #[error("authorization not yet valid (issued_at {issued_at}, now {now})")]
     NotYetValid { issued_at: i64, now: i64 },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic-signature golden, mirrored byte-for-byte in the 1Claw vault
+    /// (`domain::redclaw::signed_authorization_deterministic_golden`). The vault
+    /// cannot link this crate, so it re-implements the claims struct and Ed25519
+    /// signing; a fixed seed + fixed claims must yield this exact signature on
+    /// both sides. If it changes here, change the vault mirror in lockstep — a
+    /// divergence means a vault-signed authorization would fail to verify.
+    #[test]
+    fn signed_authorization_deterministic_golden() {
+        let key = signing_key_from_seed([7u8; 32]);
+        let claims = AuthorizationClaims {
+            engagement_id: "eng-1".into(),
+            scope_hash: "abcd".into(),
+            operator_pubkey: String::new(), // overwritten by sign()
+            issued_at: 1000,
+            expires_at: 2000,
+            nonce: "run-1".into(),
+        };
+        let auth = Authorization::sign(claims, &key);
+        assert_eq!(
+            auth.signature,
+            "98c0b79053e029c9e669c5b003aeb2a4dba1c9fdf99ed39436fa836c7b9378487ce36d9e1e5c23fdb6f22f9d81c371bf2a735f7945a7f546e9540237a6dd140f",
+            "signed-bytes contract diverged from the vault mirror"
+        );
+        // And it verifies.
+        assert!(auth.verify_signature().is_ok());
+    }
+}
