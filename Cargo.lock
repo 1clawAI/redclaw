@@ -1272,11 +1272,15 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "redclaw-agentred",
  "redclaw-core",
+ "redclaw-egress",
  "redclaw-report",
  "redclaw-sast",
+ "redclaw-scope",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

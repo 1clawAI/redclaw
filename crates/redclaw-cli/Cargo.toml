@@ -19,6 +19,10 @@ redclaw-report = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+redclaw-egress = { workspace = true }
+redclaw-scope = { workspace = true }
+redclaw-agentred = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

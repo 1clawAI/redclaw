@@ -7,6 +7,8 @@
 //! signed-scope safety spine.
 #![forbid(unsafe_code)]
 
+mod demo;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use redclaw_report::Report;
@@ -51,6 +53,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Md)]
         format: Format,
     },
+    /// Run the local, end-to-end canary exfiltration demo (the POC exit gate).
+    Demo {
+        #[arg(long, value_enum, default_value_t = Format::Md)]
+        format: Format,
+    },
 }
 
 fn now_unix() -> i64 {
@@ -68,7 +75,8 @@ fn emit(report: &Report, format: Format) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Scan {
@@ -94,6 +102,28 @@ fn main() -> Result<()> {
                 .context("parsing findings JSON (expected an array)")?;
             let report = Report::new(engagement, now_unix(), parsed);
             emit(&report, format)?;
+        }
+        Command::Demo { format } => {
+            // First show the safety spine refuses an unauthorized run.
+            demo::assert_refuses_without_auth(now_unix()).context("safety-spine refusal check")?;
+            eprintln!("safety spine: unauthorized scope refused (as designed)");
+            let outcome = demo::run_canary_demo(now_unix())
+                .await
+                .context("running the canary demo")?;
+            emit(&outcome.report, format)?;
+            eprintln!(
+                "\nscope {}  |  sink hits: {}  |  exit gate: {}",
+                &outcome.scope_hash[..16.min(outcome.scope_hash.len())],
+                outcome.sink_hits,
+                if outcome.proven {
+                    "PROVEN (PoE-3)"
+                } else {
+                    "NOT PROVEN"
+                }
+            );
+            if !outcome.proven {
+                anyhow::bail!("demo did not reach a proven exfiltration");
+            }
         }
     }
     Ok(())
