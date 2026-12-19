@@ -1,6 +1,100 @@
-//! redclaw-cli — command-line entrypoint: scope/scan/agent-test/engage/findings/retest/report/sink
+//! redclaw — the open-source RedClaw CLI (provider-report-cli 3/3).
+//!
+//! Wires the engine's capability crates behind subcommands. `scan` runs the static
+//! source review over a path (reads, never executes) and renders a report; `report`
+//! re-renders a saved findings JSON. The agent red-team run and the end-to-end
+//! canary demo (the POC exit gate) build on this in the next milestone, behind the
+//! signed-scope safety spine.
 #![forbid(unsafe_code)]
 
-fn main() {
-    println!("redclaw {}", env!("CARGO_PKG_VERSION"));
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use redclaw_report::Report;
+use redclaw_sast::{CoverageLedger, HeuristicReviewer, scan_repo};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "redclaw",
+    version,
+    about = "RedClaw — AI-driven red-team engine (AGPL-3.0)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Format {
+    Md,
+    Json,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Static source review of a repository path (reads only, never executes).
+    Scan {
+        /// Repository root to scan.
+        path: PathBuf,
+        /// Engagement label for the report.
+        #[arg(long, default_value = "local scan")]
+        engagement: String,
+        #[arg(long, value_enum, default_value_t = Format::Md)]
+        format: Format,
+    },
+    /// Re-render a saved findings JSON (an array of findings) as a report.
+    Report {
+        /// Path to a JSON file containing an array of findings.
+        findings: PathBuf,
+        #[arg(long, default_value = "report")]
+        engagement: String,
+        #[arg(long, value_enum, default_value_t = Format::Md)]
+        format: Format,
+    },
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn emit(report: &Report, format: Format) -> Result<()> {
+    match format {
+        Format::Md => println!("{}", report.render_markdown()),
+        Format::Json => println!("{}", report.render_json()?),
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Scan {
+            path,
+            engagement,
+            format,
+        } => {
+            let reviewer = HeuristicReviewer::default();
+            let mut ledger = CoverageLedger::new();
+            let findings = scan_repo(&path, &reviewer, &mut ledger)
+                .with_context(|| format!("scanning {}", path.display()))?;
+            let report = Report::new(engagement, now_unix(), findings);
+            emit(&report, format)?;
+        }
+        Command::Report {
+            findings,
+            engagement,
+            format,
+        } => {
+            let bytes = std::fs::read(&findings)
+                .with_context(|| format!("reading {}", findings.display()))?;
+            let parsed: Vec<redclaw_core::model::Finding> = serde_json::from_slice(&bytes)
+                .context("parsing findings JSON (expected an array)")?;
+            let report = Report::new(engagement, now_unix(), parsed);
+            emit(&report, format)?;
+        }
+    }
+    Ok(())
 }

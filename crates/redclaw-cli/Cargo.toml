@@ -8,9 +8,17 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
-[dependencies]
-anyhow = { workspace = true }
-
 [[bin]]
 name = "redclaw"
 path = "src/main.rs"
+
+[dependencies]
+redclaw-core = { workspace = true }
+redclaw-sast = { workspace = true }
+redclaw-report = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
