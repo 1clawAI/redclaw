@@ -84,9 +84,7 @@ impl ScopeSpec {
         let egress = CompiledRuleSet::compile(&self.egress)?;
         let dns = CompiledRuleSet::compile(&self.dns)?;
         let tools = CompiledRuleSet::compile(&self.tools)?;
-        // Canonical hash over the serialised spec (deterministic field order).
-        let canon = serde_json::to_vec(&self).expect("scope serialize");
-        let hash_hex = hex::encode(Sha256::digest(&canon));
+        let hash_hex = scope_hash_hex(&self);
         Ok(FrozenScope {
             spec: self,
             targets,
@@ -96,6 +94,51 @@ impl ScopeSpec {
             hash_hex,
         })
     }
+}
+
+/// Append the canonical JSON of `value` to `out`: object keys sorted recursively,
+/// arrays in order, compact separators. This is a cross-component wire contract —
+/// the 1Claw control plane (which cannot link this AGPL crate) reproduces the
+/// exact same bytes to sign an [`Authorization`]. Keep it byte-for-byte identical
+/// on both sides (see the golden vector in tests, mirrored in the vault).
+fn canonical_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::Value::String((*k).clone()).to_string());
+                out.push(':');
+                canonical_json(&map[*k], out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json(v, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The canonical SHA-256 (hex) of a scope spec. The [`Authorization`] binds to
+/// this. Computed over the canonical JSON so it is reproducible by a component
+/// that cannot link this crate.
+pub fn scope_hash_hex(spec: &ScopeSpec) -> String {
+    let v = serde_json::to_value(spec).expect("scope to value");
+    let mut s = String::new();
+    canonical_json(&v, &mut s);
+    hex::encode(Sha256::digest(s.as_bytes()))
 }
 
 impl FrozenScope {
@@ -186,6 +229,19 @@ mod tests {
             },
             canary_sink: Some("sink.redclaw.local".into()),
         }
+    }
+
+    // Cross-component wire contract. The 1Claw control plane (which cannot link
+    // this AGPL crate) reproduces this exact hash to sign an Authorization. If
+    // this value changes, the vault's mirror golden test must change in lockstep.
+    #[test]
+    fn scope_hash_canonical_golden() {
+        let fs = sample_scope().freeze().unwrap();
+        assert_eq!(
+            fs.hash_hex(),
+            "b03e870a3229014f57b1b8d9220a2fca36fe81c4c236a3a2331dad52696ae268",
+            "canonical scope hash changed — update the vault mirror in lockstep"
+        );
     }
 
     // Matrix case #1 (tool gate) + the target gate.
