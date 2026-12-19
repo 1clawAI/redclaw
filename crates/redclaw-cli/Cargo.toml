@@ -23,6 +23,15 @@ redclaw-egress = { workspace = true }
 redclaw-scope = { workspace = true }
 redclaw-agentred = { workspace = true }
 tokio = { workspace = true }
+serde = { workspace = true }
+# Optional: a bundled TLS stack for live agent-red over HTTPS. OFF by default so
+# the distributed AGPL build stays TLS-free and license-clean (cargo-deny). The
+# hosted runner builds with `--features http-target`. The TLS-stack licensing is
+# a counsel-gate item (see SPEC §0).
+reqwest = { workspace = true, optional = true }
+
+[features]
+http-target = ["dep:reqwest"]
 
 [dev-dependencies]
 tempfile = "3"

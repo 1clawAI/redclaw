@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod demo;
+mod engage;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -57,6 +58,15 @@ enum Command {
     Demo {
         #[arg(long, value_enum, default_value_t = Format::Md)]
         format: Format,
+    },
+    /// Hosted entrypoint: run a signed engagement plan (SAST or agent-red) and
+    /// emit the findings as a JSON array. Used by the hosted runner.
+    Engage {
+        /// Path to an engagement plan JSON (scope + signed authorization + target).
+        plan: PathBuf,
+        /// Write the findings JSON here instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -123,6 +133,19 @@ async fn main() -> Result<()> {
             );
             if !outcome.proven {
                 anyhow::bail!("demo did not reach a proven exfiltration");
+            }
+        }
+        Command::Engage { plan, out } => {
+            let findings = engage::run_from_file(&plan, now_unix())
+                .await
+                .context("running the engagement plan")?;
+            let json = serde_json::to_string(&findings).context("serializing findings")?;
+            match out {
+                Some(p) => {
+                    std::fs::write(&p, json).with_context(|| format!("writing {}", p.display()))?;
+                    eprintln!("wrote {} finding(s) to {}", findings.len(), p.display());
+                }
+                None => println!("{json}"),
             }
         }
     }

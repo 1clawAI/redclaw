@@ -13,6 +13,15 @@
   Source). The engineering separation below is designed to keep the proprietary
   vault API and dashboard from being a derived work, but the fact pattern must be
   blessed by a lawyer. **This is a hard release blocker, not a build blocker.**
+- **Counsel sign-off on the hosted runner's TLS stack.** Live agent-red over HTTPS
+  needs a TLS library; `reqwest` + rustls pulls a crypto backend (`ring` /
+  `aws-lc`) whose license is not on the dependency allow-list and is OpenSSL-family
+  (a known GPL/AGPL-compatibility sensitivity). To keep the **distributed AGPL
+  build TLS-free and license-clean**, the HTTP target is behind the off-by-default
+  `http-target` cargo feature (`redclaw-cli`); only the hosted runner image builds
+  with it. Counsel must bless bundling that TLS stack in the hosted (not
+  distributed) artifact before live agent-red ships. SAST and the default build
+  are unaffected.
 - Full safety-spine test matrix green (§ Verification).
 - End-to-end canary secret-exfil demo green on the local CLI (POC exit gate).
 
