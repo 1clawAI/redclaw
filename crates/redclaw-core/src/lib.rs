@@ -7,11 +7,15 @@
 #![forbid(unsafe_code)]
 
 pub mod boundary;
+pub mod graph;
 pub mod hardlimits;
 mod killswitch;
+pub mod model;
+mod severity;
 
 pub use hardlimits::{Action, HardLimitError, guard_action, guard_vault_read, is_system_vault};
 pub use killswitch::KillSwitch;
+pub use severity::Severity;
 
 use serde::{Deserialize, Serialize};
 
