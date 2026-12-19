@@ -1149,7 +1149,13 @@ dependencies = [
 name = "redclaw-agentred"
 version = "0.0.0"
 dependencies = [
+ "hex",
+ "redclaw-core",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
