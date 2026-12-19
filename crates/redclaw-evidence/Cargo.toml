@@ -9,5 +9,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+redclaw-core = { workspace = true }
+redclaw-store = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }

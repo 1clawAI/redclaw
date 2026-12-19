@@ -1136,8 +1136,12 @@ dependencies = [
 name = "redclaw-evidence"
 version = "0.0.0"
 dependencies = [
+ "redclaw-core",
+ "redclaw-store",
  "serde",
+ "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
