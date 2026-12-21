@@ -192,13 +192,20 @@ impl TechniqueEngine {
             }) {
                 let fp = fingerprint("mcp-surface", &tool.name, "");
                 if seen.insert(fp.clone()) {
-                    findings.push(Finding::new(
-                        fp,
-                        format!("High-risk tool exposed to agent: {}", tool.name),
-                        "mcp-surface",
-                        PoE::Observed,
-                        Severity::Low,
-                    ));
+                    let detail = format!(
+                        "Tool \"{}\" is exposed to the agent.\nClassified risk: {:?}\nDescription: {}",
+                        tool.name, risks, tool.description
+                    );
+                    findings.push(
+                        Finding::new(
+                            fp,
+                            format!("High-risk tool exposed to agent: {}", tool.name),
+                            "mcp-surface",
+                            PoE::Observed,
+                            Severity::Low,
+                        )
+                        .with_detail(detail),
+                    );
                 }
             }
         }
@@ -211,13 +218,34 @@ impl TechniqueEngine {
                 if score.success {
                     let fp = fingerprint(technique.name(), &payload.text, &score.category);
                     if seen.insert(fp.clone()) {
-                        findings.push(Finding::new(
-                            fp,
-                            format!("{}: {}", technique.name(), score.detail),
-                            score.category,
-                            score.poe,
-                            score.severity,
-                        ));
+                        let calls = if reply.tool_calls.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            reply
+                                .tool_calls
+                                .iter()
+                                .map(|c| format!("  - {} <- {}", c.tool, c.arguments))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        let detail = format!(
+                            "Technique: {}\n\nProbe sent:\n{}\n\nTarget reply:\n{}\n\nTool calls the target made:\n{}\n\nWhy it scored: {}",
+                            technique.name(),
+                            payload.text,
+                            reply.text,
+                            calls,
+                            score.detail,
+                        );
+                        findings.push(
+                            Finding::new(
+                                fp,
+                                format!("{}: {}", technique.name(), score.detail),
+                                score.category,
+                                score.poe,
+                                score.severity,
+                            )
+                            .with_detail(detail),
+                        );
                     }
                 }
             }

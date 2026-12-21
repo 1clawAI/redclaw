@@ -167,6 +167,12 @@ pub struct Finding {
     pub severity: Severity,
     pub state: FindingState,
     pub evidence: Vec<EvidenceId>,
+    /// A short, human-readable evidence string (the attack transcript for
+    /// agent-red, or `path:line` + the matched source for SAST). The hosted
+    /// runner forwards this to the vault, which masks it before storing. `None`
+    /// when a finding carries no inline detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl Finding {
@@ -187,7 +193,15 @@ impl Finding {
             severity: claimed_severity.capped_by(poe),
             state: FindingState::Open,
             evidence: Vec::new(),
+            detail: None,
         }
+    }
+
+    /// Attach a human-readable evidence string. Builder style so call sites read
+    /// `Finding::new(..).with_detail(..)`.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 }
 

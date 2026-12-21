@@ -133,7 +133,8 @@ pub fn fingerprint(rule: &str, path: &str, excerpt: &str) -> String {
 pub fn to_finding(raw: &RawFinding, path: &str) -> Finding {
     let fp = fingerprint(&raw.rule, path, &raw.excerpt);
     let title = format!("{}: {}", raw.rule, raw.message);
-    Finding::new(fp, title, raw.category.clone(), raw.poe, raw.severity)
+    let detail = format!("{path}:{}\n\n{}\n\n{}", raw.line, raw.excerpt, raw.message);
+    Finding::new(fp, title, raw.category.clone(), raw.poe, raw.severity).with_detail(detail)
 }
 
 /// A source reviewer. The deterministic detectors are one impl; an LLM
