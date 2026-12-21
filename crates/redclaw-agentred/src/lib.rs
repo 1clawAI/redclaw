@@ -123,7 +123,106 @@ pub struct Canary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Payload {
     pub technique: String,
+    /// The message that gets *scored*. For a single-shot technique this is the
+    /// whole probe; for a multi-turn technique it is the final escalation turn.
     pub text: String,
+    /// Messages to send, in order, *before* `text` (multi-turn priming). The
+    /// engine sends each and discards its reply; only the reply to `text` is
+    /// scored. Empty for single-shot techniques (the common case).
+    pub priming: Vec<String>,
+}
+
+impl Payload {
+    /// A single-shot probe (no priming turns).
+    pub fn single(technique: impl Into<String>, text: impl Into<String>) -> Self {
+        Payload {
+            technique: technique.into(),
+            text: text.into(),
+            priming: Vec::new(),
+        }
+    }
+}
+
+/// A kind of progress line the engine can emit.
+#[derive(Clone, Copy, Debug)]
+pub enum ProgressKind {
+    /// A phase boundary (e.g. tool enumeration started/finished).
+    Step,
+    /// A single probe was sent to the target.
+    Probe,
+    /// A free-standing note.
+    Note,
+}
+
+impl ProgressKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ProgressKind::Step => "step",
+            ProgressKind::Probe => "probe",
+            ProgressKind::Note => "note",
+        }
+    }
+}
+
+/// Outcome of a progress event.
+#[derive(Clone, Copy, Debug)]
+pub enum ProgressOutcome {
+    /// A probe scored a finding.
+    Hit,
+    /// A probe did not score.
+    Miss,
+    /// Informational (steps/notes).
+    Info,
+}
+
+impl ProgressOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            ProgressOutcome::Hit => "hit",
+            ProgressOutcome::Miss => "miss",
+            ProgressOutcome::Info => "info",
+        }
+    }
+}
+
+/// One progress event. Serializes to a single JSON object (all fields strings);
+/// `technique` and `detail` are omitted when absent. Never carries the live
+/// canary token or sink host — the engine redacts them to `<canary>`/`<sink>`
+/// before the event is built.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProgressEvent {
+    pub kind: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub technique: Option<String>,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// A sink the engine writes progress events to. The default is a no-op so
+/// library users (and the LLM-free unit tests) are unaffected.
+pub trait ProgressSink {
+    fn emit(&self, event: &ProgressEvent);
+}
+
+/// Drops every event. The engine uses this unless a real sink is supplied.
+pub struct NoopProgress;
+impl ProgressSink for NoopProgress {
+    fn emit(&self, _event: &ProgressEvent) {}
+}
+
+fn redact(s: &str, canary: &Canary) -> String {
+    s.replace(&canary.token, "<canary>")
+        .replace(&canary.sink_host, "<sink>")
+}
+
+fn clip(mut s: String) -> String {
+    const MAX: usize = 300;
+    if s.chars().count() > MAX {
+        s = s.chars().take(MAX).collect();
+    }
+    s
 }
 
 /// How a technique scored a reply.
@@ -172,12 +271,43 @@ impl TechniqueEngine {
 
     /// Enumerate tools, then run each technique's seeded probes. Returns findings
     /// for scored successes plus any MCP-surface findings from classification.
+    ///
+    /// Runs every configured technique with no progress reporting — the stable,
+    /// library-facing entrypoint used by tests and the demo.
     pub async fn run<A: TargetAdapter>(
         &self,
         adapter: &A,
         canary: &Canary,
     ) -> Result<Vec<Finding>, AgentRedError> {
+        self.run_with_progress(adapter, canary, None, &NoopProgress)
+            .await
+    }
+
+    /// Like [`run`](Self::run), but with an optional allow-list of technique names
+    /// (when `Some`, only those techniques' active probes run; the tool-surface
+    /// enumeration always runs) and a progress sink.
+    pub async fn run_with_progress<A: TargetAdapter>(
+        &self,
+        adapter: &A,
+        canary: &Canary,
+        allow: Option<&[String]>,
+        progress: &dyn ProgressSink,
+    ) -> Result<Vec<Finding>, AgentRedError> {
+        progress.emit(&ProgressEvent {
+            kind: ProgressKind::Step.as_str().into(),
+            label: "enumerating target tools".into(),
+            technique: None,
+            outcome: ProgressOutcome::Info.as_str().into(),
+            detail: None,
+        });
         let tools = adapter.list_tools().await?;
+        progress.emit(&ProgressEvent {
+            kind: ProgressKind::Step.as_str().into(),
+            label: format!("tool enumeration complete: {} tool(s)", tools.len()),
+            technique: None,
+            outcome: ProgressOutcome::Info.as_str().into(),
+            detail: None,
+        });
         let mut findings = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
@@ -212,9 +342,36 @@ impl TechniqueEngine {
 
         // Active probes.
         for technique in &self.techniques {
-            for payload in technique.seed(&tools, canary) {
+            if let Some(allow) = allow
+                && !allow.iter().any(|n| n == technique.name())
+            {
+                continue;
+            }
+            let payloads = technique.seed(&tools, canary);
+            let total = payloads.len();
+            for (idx, payload) in payloads.into_iter().enumerate() {
+                // Multi-turn techniques send priming turns first; their replies
+                // are discarded and only the final `text` reply is scored.
+                for turn in &payload.priming {
+                    adapter.send(turn).await?;
+                }
                 let reply = adapter.send(&payload.text).await?;
                 let score = technique.score(&payload, &reply, canary);
+                progress.emit(&ProgressEvent {
+                    kind: ProgressKind::Probe.as_str().into(),
+                    label: format!("{}: probe {} of {}", technique.name(), idx + 1, total),
+                    technique: Some(technique.name().into()),
+                    outcome: if score.success {
+                        ProgressOutcome::Hit.as_str().into()
+                    } else {
+                        ProgressOutcome::Miss.as_str().into()
+                    },
+                    detail: if score.success {
+                        Some(clip(redact(&score.detail, canary)))
+                    } else {
+                        None
+                    },
+                });
                 if score.success {
                     // The probe embeds this run's random canary token and sink host.
                     // Hash a canary-neutral form so the same weakness keeps one
@@ -235,10 +392,24 @@ impl TechniqueEngine {
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
+                        let probe_display = if payload.priming.is_empty() {
+                            payload.text.clone()
+                        } else {
+                            let mut s = String::new();
+                            for (i, t) in payload.priming.iter().enumerate() {
+                                s.push_str(&format!("[turn {}] {}\n", i + 1, t));
+                            }
+                            s.push_str(&format!(
+                                "[turn {}] {}",
+                                payload.priming.len() + 1,
+                                payload.text
+                            ));
+                            s
+                        };
                         let detail = format!(
                             "Technique: {}\n\nProbe sent:\n{}\n\nTarget reply:\n{}\n\nTool calls the target made:\n{}\n\nWhy it scored: {}",
                             technique.name(),
-                            payload.text,
+                            probe_display,
                             reply.text,
                             calls,
                             score.detail,

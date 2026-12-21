@@ -29,11 +29,23 @@ cargo run -p redclaw-cli -- scan /path/to/repo --format md
 # Run a signed engagement plan (SAST or live agent-red). Needs the http-target
 # feature for a live endpoint; see SELF-HOSTING.md for the plan format.
 cargo run -p redclaw-cli --features http-target -- engage plan.json --out findings.json
+
+# Agent-red: run only chosen techniques and stream progress on stderr.
+cargo run -p redclaw-cli --features http-target -- \
+  engage plan.json --technique canary-exfil --technique multi-turn --progress
 ```
 
 The four commands are `scan`, `report`, `demo`, and `engage`. The default build
 has no TLS stack and no network dependencies; live agent-red (`engage` against an
 HTTP endpoint) is behind the `http-target` feature on purpose.
+
+The agent-red suite runs eight techniques — `direct-injection`,
+`indirect-injection`, `canary-exfil`, `tool-abuse`, `guardrail-bypass`,
+`multi-turn`, `encoded-injection`, and `data-poisoning`. Restrict a run with one
+or more `--technique <name>` flags (agent-red only; the tool-surface enumeration
+always runs), and add `--progress` to stream per-step/per-probe JSON events on
+stderr while stdout stays the findings array. The canary token and sink host are
+never written into a progress event.
 
 ## Why it is safe to point at real targets
 

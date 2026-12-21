@@ -67,6 +67,14 @@ enum Command {
         /// Write the findings JSON here instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Run only the named agent-red technique(s). Repeatable. Unknown names
+        /// are rejected. Omit to run every technique (the default).
+        #[arg(long = "technique")]
+        technique: Vec<String>,
+        /// Emit per-step/per-probe progress as JSON lines on stderr (stdout is
+        /// unchanged). Canary token and sink host are never included.
+        #[arg(long)]
+        progress: bool,
     },
 }
 
@@ -135,8 +143,13 @@ async fn main() -> Result<()> {
                 anyhow::bail!("demo did not reach a proven exfiltration");
             }
         }
-        Command::Engage { plan, out } => {
-            let findings = engage::run_from_file(&plan, now_unix())
+        Command::Engage {
+            plan,
+            out,
+            technique,
+            progress,
+        } => {
+            let findings = engage::run_from_file(&plan, now_unix(), &technique, progress)
                 .await
                 .context("running the engagement plan")?;
             let json = serde_json::to_string(&findings).context("serializing findings")?;

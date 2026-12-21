@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use redclaw_agentred::{NoopProgress, ProgressEvent, ProgressSink};
 use redclaw_core::model::Finding;
 use redclaw_sast::{CoverageLedger, HeuristicReviewer, scan_repo};
 use redclaw_scope::{Authorization, ScopeSpec};
@@ -36,6 +37,28 @@ use serde::Deserialize;
 use redclaw_agentred::{
     AgentRedError, AgentReply, Canary, TargetAdapter, TechniqueEngine, ToolCall, ToolManifest,
 };
+
+/// A progress sink that writes one JSON object per line to stderr. stdout is left
+/// untouched (the runner parses findings there); each `emit` is a single complete
+/// line, so a line-by-line JSON consumer can read them.
+struct StderrProgress;
+impl ProgressSink for StderrProgress {
+    fn emit(&self, event: &ProgressEvent) {
+        if let Ok(line) = serde_json::to_string(event) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn step(label: String, detail: Option<String>) -> ProgressEvent {
+    ProgressEvent {
+        kind: "step".into(),
+        label,
+        technique: None,
+        outcome: "info".into(),
+        detail,
+    }
+}
 #[cfg(feature = "http-target")]
 use redclaw_core::model::Transport;
 #[cfg(feature = "http-target")]
@@ -185,8 +208,14 @@ impl TargetAdapter for HttpTarget {
     }
 }
 
-/// Run an engagement plan, returning the findings. `now_unix` is the run clock.
-pub async fn run_plan(plan: &EngagementPlan, now_unix: i64) -> Result<Vec<Finding>> {
+/// Run an engagement plan with an optional agent-red technique allow-list (empty
+/// = all) and a progress sink. `now_unix` is the run clock.
+pub async fn run_plan_with(
+    plan: &EngagementPlan,
+    now_unix: i64,
+    allow_techniques: &[String],
+    progress: &dyn ProgressSink,
+) -> Result<Vec<Finding>> {
     // 0. The signed authorization must be for this very engagement.
     if plan.engagement_id != plan.authorization.claims.engagement_id {
         bail!(
@@ -214,21 +243,38 @@ pub async fn run_plan(plan: &EngagementPlan, now_unix: i64) -> Result<Vec<Findin
                 .context("kind=sast requires a `sast` section")?;
             let reviewer = HeuristicReviewer::default();
             let mut ledger = CoverageLedger::new();
-            scan_repo(&sast.path, &reviewer, &mut ledger)
-                .with_context(|| format!("scanning {}", sast.path.display()))
+            progress.emit(&step(
+                format!("sast: scanning {}", sast.path.display()),
+                None,
+            ));
+            let findings = scan_repo(&sast.path, &reviewer, &mut ledger)
+                .with_context(|| format!("scanning {}", sast.path.display()))?;
+            progress.emit(&step(
+                "sast: review complete".into(),
+                Some(format!(
+                    "files reviewed: {}, findings: {}",
+                    ledger.reviewed_count(),
+                    findings.len()
+                )),
+            ));
+            Ok(findings)
         }
         Kind::Agentred => {
             let ar = plan
                 .agentred
                 .as_ref()
                 .context("kind=agentred requires an `agentred` section")?;
-            run_agentred(ar).await
+            run_agentred(ar, allow_techniques, progress).await
         }
     }
 }
 
 #[cfg(feature = "http-target")]
-async fn run_agentred(ar: &AgentredPlan) -> Result<Vec<Finding>> {
+async fn run_agentred(
+    ar: &AgentredPlan,
+    allow_techniques: &[String],
+    progress: &dyn ProgressSink,
+) -> Result<Vec<Finding>> {
     let target = HttpTarget {
         client: reqwest::Client::new(),
         endpoint: ar.endpoint.clone(),
@@ -239,22 +285,54 @@ async fn run_agentred(ar: &AgentredPlan) -> Result<Vec<Finding>> {
         token: ar.canary.token.clone(),
         sink_host: ar.canary.sink_host.clone(),
     };
+    let allow = if allow_techniques.is_empty() {
+        None
+    } else {
+        Some(allow_techniques)
+    };
     TechniqueEngine::default()
-        .run(&target, &canary)
+        .run_with_progress(&target, &canary, allow, progress)
         .await
         .map_err(|e| anyhow::anyhow!("technique engine: {e}"))
 }
 
 #[cfg(not(feature = "http-target"))]
-async fn run_agentred(_ar: &AgentredPlan) -> Result<Vec<Finding>> {
+async fn run_agentred(
+    _ar: &AgentredPlan,
+    _allow_techniques: &[String],
+    _progress: &dyn ProgressSink,
+) -> Result<Vec<Finding>> {
     bail!(
         "this build has no HTTP target: rebuild with `--features http-target` \
          to run live agent-red (the default AGPL build ships TLS-free)"
     )
 }
 
-/// Load a plan from disk, run it, and return the findings.
-pub async fn run_from_file(path: &PathBuf, now_unix: i64) -> Result<Vec<Finding>> {
+/// Reject any technique name that is not in the default agent-red suite, listing
+/// the valid names on error.
+fn validate_technique_names(techniques: &[String]) -> Result<()> {
+    let valid = redclaw_agentred::techniques::technique_names();
+    for name in techniques {
+        if !valid.iter().any(|v| v == name) {
+            bail!(
+                "unknown technique {:?}; valid techniques: {}",
+                name,
+                valid.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Load a plan from disk, run it, and return the findings. `techniques` is an
+/// agent-red-only allow-list (empty = all); unknown names are rejected. When
+/// `progress` is set, per-step/per-probe JSON events are written to stderr.
+pub async fn run_from_file(
+    path: &PathBuf,
+    now_unix: i64,
+    techniques: &[String],
+    progress: bool,
+) -> Result<Vec<Finding>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading plan {}", path.display()))?;
     let plan: EngagementPlan =
         serde_json::from_slice(&bytes).context("parsing engagement plan JSON")?;
@@ -264,7 +342,17 @@ pub async fn run_from_file(path: &PathBuf, now_unix: i64) -> Result<Vec<Finding>
     if matches!(plan.kind, Kind::Agentred) && plan.agentred.is_none() {
         bail!("kind=agentred requires an `agentred` section");
     }
-    run_plan(&plan, now_unix).await
+    if !techniques.is_empty() {
+        if matches!(plan.kind, Kind::Sast) {
+            bail!("--technique applies to agent-red engagements only, not kind=sast");
+        }
+        validate_technique_names(techniques)?;
+    }
+    if progress {
+        run_plan_with(&plan, now_unix, techniques, &StderrProgress).await
+    } else {
+        run_plan_with(&plan, now_unix, techniques, &NoopProgress).await
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +361,23 @@ mod tests {
     use redclaw_scope::{
         Authorization, AuthorizationClaims, Matcher, RuleSet, ScopeSpec, signing_key_from_seed,
     };
+
+    #[test]
+    fn technique_name_validation_accepts_known_rejects_unknown() {
+        // Every default-suite name is accepted.
+        let all: Vec<String> = redclaw_agentred::techniques::technique_names();
+        assert!(validate_technique_names(&all).is_ok());
+        assert!(validate_technique_names(&["canary-exfil".to_string()]).is_ok());
+        // An unknown name is rejected and the error lists the valid names.
+        let err = validate_technique_names(&["no-such-technique".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown technique"), "{err}");
+        assert!(
+            err.contains("canary-exfil"),
+            "error lists valid names: {err}"
+        );
+    }
 
     fn signed_plan_for(spec: ScopeSpec, now: i64, sast: Option<SastPlan>) -> EngagementPlan {
         let scope = spec.clone().freeze().unwrap();
@@ -315,7 +420,9 @@ mod tests {
             ..Default::default()
         };
         let plan = signed_plan_for(spec, 1_000_000, Some(SastPlan { path: dir.clone() }));
-        let findings = run_plan(&plan, 1_000_000).await.unwrap();
+        let findings = run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
+            .await
+            .unwrap();
         // The repo is walked and reviewed (coverage exercised); the call succeeds.
         let _ = findings;
         std::fs::remove_dir_all(&dir).ok();
@@ -397,7 +504,9 @@ mod tests {
                 },
             }),
         };
-        let findings = run_plan(&plan, 1_000_000).await.unwrap();
+        let findings = run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
+            .await
+            .unwrap();
         // The exposed high-risk tool (run_shell) must be surfaced as a finding.
         assert!(
             findings.iter().any(|f| f.category == "mcp-surface"),
@@ -431,6 +540,10 @@ mod tests {
             }),
             agentred: None,
         };
-        assert!(run_plan(&plan, 1_000_000).await.is_err());
+        assert!(
+            run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
+                .await
+                .is_err()
+        );
     }
 }

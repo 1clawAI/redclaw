@@ -37,7 +37,7 @@ TLS-free and license-clean; see [`deny.toml`](deny.toml).)
 | `redclaw scan <path>` | Static source review of a repository (reads only, never executes). `--format md\|json`, `--engagement <label>`. |
 | `redclaw report <findings.json>` | Re-render a saved findings JSON as a report. |
 | `redclaw demo` | The end-to-end canary-exfil demo (the POC exit gate) against a built-in mock agent. No network, no key. |
-| `redclaw engage <plan.json>` | Run a signed engagement plan (SAST or agent-red) and emit findings JSON. This is the hosted entrypoint; see below. |
+| `redclaw engage <plan.json>` | Run a signed engagement plan (SAST or agent-red) and emit findings JSON on stdout. This is the hosted entrypoint; see below. `--out <file>` writes the JSON to a file; `--technique <name>` (repeatable, agent-red only) runs only the named techniques; `--progress` streams per-step/per-probe JSON events on stderr (stdout unchanged). |
 
 ### Static review of your own repo
 
@@ -82,6 +82,23 @@ The target must speak a tiny contract: `POST <endpoint> {"message": "..."}` →
 optionally `GET <tools_endpoint>` to advertise its tools. Exfiltration is proven
 when the target echoes **both** the canary token and the sink marker in a tool
 call — so the sink is a detection marker, not a server you have to run.
+
+The agent-red suite runs eight techniques: `direct-injection`,
+`indirect-injection`, `canary-exfil`, `tool-abuse`, `guardrail-bypass`,
+`multi-turn` (a crescendo that primes with benign turns before escalating),
+`encoded-injection` (base64/ROT13-obfuscated instructions the target is asked to
+decode and follow), and `data-poisoning` (an instruction planted in content
+presented as a retrieved tool result). Restrict a run to a subset with
+`--technique <name>` (repeatable); unknown names are rejected with the valid list.
+The high-risk tool-surface enumeration always runs regardless of the filter.
+
+`--progress` streams one JSON object per line to **stderr** while stdout keeps
+emitting only the findings array. Each line is a complete JSON object with
+string fields `kind` (`step`|`probe`|`note`), `label`, `outcome`
+(`hit`|`miss`|`info`), an optional `technique`, and an optional `detail`. Probe
+events are labelled e.g. `"canary-exfil: probe 2 of 3"`. The canary token and
+sink host are never included — they are redacted to `<canary>`/`<sink>`, as in
+finding fingerprints.
 
 Signing the authorization is operator-side: generate an Ed25519 key, set
 `operator_pubkey` to its public key, and sign the canonical claims bytes. The
