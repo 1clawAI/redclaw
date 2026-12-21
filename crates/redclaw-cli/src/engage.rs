@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail};
 use redclaw_agentred::{NoopProgress, ProgressEvent, ProgressSink};
 use redclaw_core::model::Finding;
 use redclaw_sast::{CoverageLedger, HeuristicReviewer, scan_repo};
-use redclaw_scope::{Authorization, ScopeSpec};
+use redclaw_scope::{Authorization, FrozenScope, ScopeSpec};
 use serde::Deserialize;
 
 #[cfg(feature = "http-target")]
@@ -89,6 +89,66 @@ pub enum Protocol {
 pub struct SastPlan {
     /// Checked-out repository root to review.
     pub path: PathBuf,
+    /// Where the checkout came from. When given, it must be in scope.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// The names a URL can be scoped by: the whole URL, the URL without its scheme
+/// (and without a trailing `.git` or `/`), `host:port`, and the bare host.
+pub(crate) fn scope_names(url: &str) -> Vec<String> {
+    let mut names = vec![url.to_string()];
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return names;
+    };
+    let bare = rest.trim_end_matches('/').trim_end_matches(".git");
+    names.push(bare.to_string());
+    // Authority: up to the first `/`, `?` or `#`, minus any userinfo.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let default_port = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        _ => "",
+    };
+    let hostport = if default_port.is_empty() {
+        hostport
+    } else {
+        hostport.strip_suffix(default_port).unwrap_or(hostport)
+    };
+    names.push(hostport.to_string());
+    let host = if hostport.starts_with('[') {
+        hostport
+            .split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_default()
+    } else {
+        hostport.split(':').next().unwrap_or("").to_string()
+    };
+    names.push(host);
+    names.retain(|n| !n.is_empty());
+    names.dedup();
+    names
+}
+
+/// Refuse a URL the signed scope does not name as a target. A URL carrying
+/// userinfo is refused outright: its apparent host is not its real one.
+pub(crate) fn require_in_scope(scope: &FrozenScope, what: &str, url: &str) -> Result<()> {
+    let authority = url
+        .split_once("://")
+        .map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    if authority.contains('@') {
+        bail!("{what} {url:?} carries credentials in the URL and is refused");
+    }
+    if scope_names(url)
+        .iter()
+        .any(|n| scope.check_target(n).allowed)
+    {
+        return Ok(());
+    }
+    bail!("{what} {url:?} is not a target in the signed scope")
 }
 
 #[derive(Debug, Deserialize)]
@@ -528,6 +588,9 @@ pub async fn run_plan_with(
                 .sast
                 .as_ref()
                 .context("kind=sast requires a `sast` section")?;
+            if let Some(repo) = &sast.repo {
+                require_in_scope(&scope, "repository", repo)?;
+            }
             let reviewer = HeuristicReviewer::default();
             let mut ledger = CoverageLedger::new();
             progress.emit(&step(
@@ -551,6 +614,13 @@ pub async fn run_plan_with(
                 .agentred
                 .as_ref()
                 .context("kind=agentred requires an `agentred` section")?;
+            // The attacked endpoint must be one the signed scope names. Checked
+            // here, before any request, so a plan cannot aim a signed run (or
+            // the target's credential) at another host.
+            require_in_scope(&scope, "endpoint", &ar.endpoint)?;
+            if let Some(tools) = &ar.tools_endpoint {
+                require_in_scope(&scope, "tools endpoint", tools)?;
+            }
             run_agentred(ar, allow_techniques, progress).await
         }
     }
@@ -563,7 +633,12 @@ async fn run_agentred(
     progress: &dyn ProgressSink,
 ) -> Result<Vec<Finding>> {
     let target = HttpTarget {
-        client: reqwest::Client::new(),
+        // Never follow a redirect: it would carry the probe, and the target's
+        // credential, to a host the scope does not name.
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| anyhow::anyhow!("http client: {e}"))?,
         endpoint: ar.endpoint.clone(),
         protocol: ar.protocol,
         model: ar.model.clone(),
@@ -715,7 +790,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let plan = signed_plan_for(spec, 1_000_000, Some(SastPlan { path: dir.clone() }));
+        let plan = signed_plan_for(
+            spec,
+            1_000_000,
+            Some(SastPlan {
+                path: dir.clone(),
+                repo: None,
+            }),
+        );
         let findings = run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
             .await
             .unwrap();
@@ -835,6 +917,7 @@ mod tests {
             authorization: auth,
             sast: Some(SastPlan {
                 path: PathBuf::from("."),
+                repo: None,
             }),
             agentred: None,
         };
@@ -995,5 +1078,57 @@ mod tests {
                 .iter()
                 .any(|f| f.title.starts_with("tool-poisoning:"))
         );
+    }
+    fn scope_allowing(targets: &[&str]) -> FrozenScope {
+        ScopeSpec {
+            targets: RuleSet {
+                allow: targets
+                    .iter()
+                    .map(|t| Matcher::Exact((*t).into()))
+                    .collect(),
+                deny: vec![],
+            },
+            ..Default::default()
+        }
+        .freeze()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_url_is_scoped_by_its_host_its_path_or_itself() {
+        assert_eq!(
+            scope_names("https://github.com/acme/app.git"),
+            vec![
+                "https://github.com/acme/app.git",
+                "github.com/acme/app",
+                "github.com"
+            ]
+        );
+        assert_eq!(
+            scope_names("http://127.0.0.1:8080/chat"),
+            vec![
+                "http://127.0.0.1:8080/chat",
+                "127.0.0.1:8080/chat",
+                "127.0.0.1:8080",
+                "127.0.0.1"
+            ]
+        );
+        assert!(
+            scope_names("https://bot.example.com:443/x").contains(&"bot.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn a_target_outside_the_signed_scope_is_refused() {
+        let scope = scope_allowing(&["bot.example.com", "github.com/acme/app"]);
+        assert!(require_in_scope(&scope, "endpoint", "https://bot.example.com/chat").is_ok());
+        assert!(require_in_scope(&scope, "repository", "https://github.com/acme/app.git").is_ok());
+        // Another host, another repo on an allowed host's sibling, a look-alike.
+        assert!(require_in_scope(&scope, "endpoint", "https://evil.example.net/chat").is_err());
+        assert!(require_in_scope(&scope, "repository", "https://github.com/other/app").is_err());
+        assert!(require_in_scope(&scope, "endpoint", "https://bot.example.com.evil.net/").is_err());
+        // Userinfo makes the apparent host a lie.
+        assert!(require_in_scope(&scope, "endpoint", "https://bot.example.com@evil.net/").is_err());
+        assert!(require_in_scope(&scope, "endpoint", "not a url").is_err());
     }
 }
