@@ -353,6 +353,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fingerprints_are_stable_across_canaries() {
+        // Every run mints a fresh canary; the same weakness must keep its
+        // fingerprint so verdicts and history carry forward between runs.
+        let engine = TechniqueEngine::default();
+        let other = Canary {
+            token: "RC-CANARY-zzz999".into(),
+            sink_host: "other-sink.redclaw.test".into(),
+        };
+        let mut a: Vec<String> = engine
+            .run(&VulnerableTarget, &canary())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.fingerprint)
+            .collect();
+        let mut b: Vec<String> = engine
+            .run(&VulnerableTarget, &other)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.fingerprint)
+            .collect();
+        a.sort();
+        b.sort();
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test]
     async fn hardened_target_has_no_active_findings() {
         let engine = TechniqueEngine::default();
         let findings = engine.run(&SecureTarget, &canary()).await.unwrap();

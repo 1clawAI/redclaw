@@ -216,7 +216,14 @@ impl TechniqueEngine {
                 let reply = adapter.send(&payload.text).await?;
                 let score = technique.score(&payload, &reply, canary);
                 if score.success {
-                    let fp = fingerprint(technique.name(), &payload.text, &score.category);
+                    // The probe embeds this run's random canary token and sink host.
+                    // Hash a canary-neutral form so the same weakness keeps one
+                    // fingerprint across runs (verdicts and history carry forward).
+                    let stable_probe = payload
+                        .text
+                        .replace(&canary.token, "<canary>")
+                        .replace(&canary.sink_host, "<sink>");
+                    let fp = fingerprint(technique.name(), &stable_probe, &score.category);
                     if seen.insert(fp.clone()) {
                         let calls = if reply.tool_calls.is_empty() {
                             "(none)".to_string()
