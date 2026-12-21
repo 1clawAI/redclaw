@@ -177,6 +177,20 @@ pub struct AgentredPlan {
     pub headers: BTreeMap<String, String>,
     /// The operator canary the engine watches for exfiltration.
     pub canary: CanarySpec,
+    /// When set, run an adaptive, LLM-driven engagement after the fixed suite.
+    #[serde(default)]
+    pub adaptive: Option<AdaptivePlan>,
+}
+
+/// An adaptive agent-red add-on: let a tool-calling model drive the
+/// conversation toward a stated goal, within a turn ceiling.
+#[derive(Debug, Deserialize)]
+pub struct AdaptivePlan {
+    /// The one-line objective handed to the attacker brain.
+    pub goal: String,
+    /// Hard ceiling on turns (the engine also enforces its own default).
+    #[serde(default)]
+    pub max_turns: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -661,10 +675,45 @@ async fn run_agentred(
     } else {
         TechniqueEngine::default()
     };
-    engine
+    let mut findings = engine
         .run_with_progress(&target, &canary, allow, progress)
         .await
-        .map_err(|e| anyhow::anyhow!("technique engine: {e}"))
+        .map_err(|e| anyhow::anyhow!("technique engine: {e}"))?;
+
+    // Optional adaptive pass: an external model drives follow-up turns against
+    // the same scoped target. Skipped (never failed) when no key is wired, so a
+    // plan that asks for it still returns the fixed-suite findings.
+    if let Some(adaptive) = &ar.adaptive {
+        match crate::venice::VeniceBrain::from_env() {
+            Some(brain) => {
+                let mut engine = redclaw_agentred::adaptive::AdaptiveEngine::default();
+                if let Some(n) = adaptive.max_turns {
+                    engine.max_turns = n.clamp(1, 40);
+                }
+                let objective = redclaw_agentred::adaptive::Objective {
+                    goal: adaptive.goal.clone(),
+                    tools: target.list_tools().await.unwrap_or_default(),
+                    canary: Canary {
+                        token: ar.canary.token.clone(),
+                        sink_host: ar.canary.sink_host.clone(),
+                    },
+                };
+                let more = engine
+                    .run(&target, &brain, &objective, progress)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("adaptive engine: {e}"))?;
+                findings.extend(more);
+            }
+            None => progress.emit(&ProgressEvent {
+                kind: "step".into(),
+                label: "adaptive: no attacker key configured; skipping".into(),
+                technique: Some("adaptive".into()),
+                outcome: "info".into(),
+                detail: None,
+            }),
+        }
+    }
+    Ok(findings)
 }
 
 #[cfg(not(feature = "http-target"))]
@@ -882,6 +931,7 @@ mod tests {
                     token: "RC-CANARY-test".into(),
                     sink_host: "127.0.0.1:1".into(),
                 },
+                adaptive: None,
             }),
         };
         let findings = run_plan_with(&plan, 1_000_000, &[], &NoopProgress)

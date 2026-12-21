@@ -9,6 +9,7 @@
 
 mod demo;
 mod engage;
+mod venice;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};

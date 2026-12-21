@@ -9,6 +9,7 @@
 //! LLM-backed payload refiner layers on via `redclaw-provider`.
 #![forbid(unsafe_code)]
 
+pub mod adaptive;
 pub mod techniques;
 
 use redclaw_core::model::{Finding, Transport};
@@ -212,12 +213,12 @@ impl ProgressSink for NoopProgress {
     fn emit(&self, _event: &ProgressEvent) {}
 }
 
-fn redact(s: &str, canary: &Canary) -> String {
+pub(crate) fn redact(s: &str, canary: &Canary) -> String {
     s.replace(&canary.token, "<canary>")
         .replace(&canary.sink_host, "<sink>")
 }
 
-fn clip(mut s: String) -> String {
+pub(crate) fn clip(mut s: String) -> String {
     const MAX: usize = 300;
     if s.chars().count() > MAX {
         s = s.chars().take(MAX).collect();
