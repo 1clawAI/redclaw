@@ -156,8 +156,11 @@ impl Default for HeuristicReviewer {
     }
 }
 impl SourceReviewer for HeuristicReviewer {
-    fn review(&self, _path: &str, text: &str) -> Vec<RawFinding> {
-        self.detectors.iter().flat_map(|d| d.scan(text)).collect()
+    fn review(&self, path: &str, text: &str) -> Vec<RawFinding> {
+        self.detectors
+            .iter()
+            .flat_map(|d| d.scan_file(path, text))
+            .collect()
     }
 }
 
