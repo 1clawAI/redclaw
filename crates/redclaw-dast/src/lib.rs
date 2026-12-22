@@ -1,15 +1,417 @@
-//! redclaw-dast — dynamic app scanning (STUB this phase)
+//! redclaw-dast — passive dynamic web checks.
 //!
-//! STATUS: stub this phase — not yet implemented.
+//! Scope: **passive only.** The engine makes at most one ordinary request per
+//! target (the client the CLI injects) and reads what any browser would see:
+//! the response status, the headers, the cookies, and the URL scheme. It sends
+//! no payloads, follows no redirects, fuzzes nothing, and never tries to make
+//! the target do anything. Active exploitation is deliberately out of scope.
+//!
+//! Because nothing is exploited, every finding is proof-of-exploit
+//! [`PoE::Observed`], so severity is capped at [`Severity::Low`] on
+//! construction. The title and detail carry the specifics; the low severity is
+//! the honest statement that a weakness was *observed*, not *proven*.
 #![forbid(unsafe_code)]
 
-/// Crate version, surfaced for diagnostics and the `redclaw --version` banner.
+use redclaw_core::model::Finding;
+use redclaw_core::{PoE, Severity};
+use sha2::{Digest, Sha256};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, thiserror::Error)]
+pub enum DastError {
+    #[error("web probe failed for {url}: {source}")]
+    Probe {
+        url: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+/// What a passive fetch observed. The CLI fills this in with a real HTTP client;
+/// the engine never opens a socket itself.
+#[derive(Clone, Debug, Default)]
+pub struct ResponseInfo {
+    pub status: u16,
+    /// Response headers, lower-cased names, in arrival order.
+    pub headers: Vec<(String, String)>,
+    /// TLS facts, when the probe could see them. `None` leaves the TLS checks
+    /// unrun rather than guessing.
+    pub tls: Option<TlsInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TlsInfo {
+    /// e.g. "TLS 1.3", "TLS 1.2", "TLS 1.0".
+    pub protocol: String,
+    /// Days until the leaf certificate expires (negative = already expired).
+    pub cert_expires_in_days: Option<i64>,
+}
+
+impl ResponseInfo {
+    fn header(&self, name: &str) -> Option<&str> {
+        let n = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == n)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn headers_all<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        let n = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.to_ascii_lowercase() == n)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A passive web fetch. One request, no redirects, read-only. The CLI provides
+/// the implementation (reqwest, behind its `http-target` feature) so the engine
+/// core carries no TLS or HTTP stack.
+pub trait WebProbe {
+    #[allow(async_fn_in_trait)]
+    async fn fetch(&self, url: &str) -> Result<ResponseInfo, DastError>;
+}
+
+/// Progress callback so the runner can stream per-target progress.
+pub trait DastProgress {
+    fn step(&self, message: &str);
+}
+
+/// A no-op progress sink.
+pub struct NoProgress;
+impl DastProgress for NoProgress {
+    fn step(&self, _message: &str) {}
+}
+
+fn fp(check: &str, url: &str) -> String {
+    // Fingerprint on the host, not the full URL, so query strings and run-time
+    // noise don't fork a finding across runs.
+    let host = host_of(url);
+    let mut h = Sha256::new();
+    h.update(b"dast|");
+    h.update(check.as_bytes());
+    h.update(b"|");
+    h.update(host.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn host_of(url: &str) -> String {
+    let no_scheme = url.split("://").nth(1).unwrap_or(url);
+    no_scheme
+        .split('/')
+        .next()
+        .unwrap_or(no_scheme)
+        .to_ascii_lowercase()
+}
+
+fn finding(check: &str, url: &str, title: String, detail: String) -> Finding {
+    // Passive observation only: PoE::Observed caps severity at Low.
+    Finding::new(
+        fp(check, url),
+        title,
+        "web-config",
+        PoE::Observed,
+        Severity::Medium,
+    )
+    .with_detail(detail)
+}
+
+/// Analyze one response passively and return findings. Pure and synchronous, so
+/// it is fully unit-testable without a network.
+pub fn analyze(url: &str, info: &ResponseInfo) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let is_https = url.starts_with("https://");
+
+    if !is_https {
+        out.push(finding(
+            "no-https",
+            url,
+            "Served over plain HTTP".into(),
+            format!("{url} is not served over HTTPS; traffic can be read or altered in transit."),
+        ));
+    }
+
+    // Security headers. A missing one is a hardening gap, not a breach.
+    let header_checks: &[(&str, &str, &str)] = &[
+        (
+            "hsts",
+            "strict-transport-security",
+            "No HSTS header; a browser may be downgraded to HTTP on a later visit.",
+        ),
+        (
+            "csp",
+            "content-security-policy",
+            "No Content-Security-Policy; the page has no declared script/content allowlist.",
+        ),
+        (
+            "nosniff",
+            "x-content-type-options",
+            "No X-Content-Type-Options: nosniff; the browser may MIME-sniff responses.",
+        ),
+        (
+            "referrer",
+            "referrer-policy",
+            "No Referrer-Policy; full URLs may leak to other sites in the Referer header.",
+        ),
+        (
+            "permissions",
+            "permissions-policy",
+            "No Permissions-Policy; powerful browser features are not restricted.",
+        ),
+        (
+            "coop",
+            "cross-origin-opener-policy",
+            "No Cross-Origin-Opener-Policy; the page shares a browsing context group with openers.",
+        ),
+    ];
+    for (id, header, why) in header_checks {
+        if info.header(header).is_none() {
+            out.push(finding(
+                id,
+                url,
+                format!("Missing {header}"),
+                (*why).to_string(),
+            ));
+        }
+    }
+
+    // Framing: either X-Frame-Options or a CSP frame-ancestors directive.
+    let csp = info.header("content-security-policy").unwrap_or("");
+    let has_frame_ancestors = csp.to_ascii_lowercase().contains("frame-ancestors");
+    if info.header("x-frame-options").is_none() && !has_frame_ancestors {
+        out.push(finding(
+            "framing",
+            url,
+            "No clickjacking protection".into(),
+            "Neither X-Frame-Options nor a CSP frame-ancestors directive is set; the page can be framed by any site.".into(),
+        ));
+    }
+
+    // Version disclosure.
+    for (id, header) in [("server-banner", "server"), ("powered-by", "x-powered-by")] {
+        if let Some(v) = info.header(header) {
+            // A bare product name without a version is fine; flag only when it
+            // looks like it leaks a version (contains a digit).
+            if v.chars().any(|c| c.is_ascii_digit()) {
+                out.push(finding(
+                    id,
+                    url,
+                    format!("{header} reveals a version"),
+                    format!("The {header} header is \"{}\", which names a software version an attacker can match to known CVEs.", clip(v, 120)),
+                ));
+            }
+        }
+    }
+
+    // Cookies.
+    for raw in info.headers_all("set-cookie") {
+        let lc = raw.to_ascii_lowercase();
+        let name = raw.split('=').next().unwrap_or("cookie").trim();
+        let mut missing = Vec::new();
+        if !lc.contains("secure") {
+            missing.push("Secure");
+        }
+        if !lc.contains("httponly") {
+            missing.push("HttpOnly");
+        }
+        if !lc.contains("samesite") {
+            missing.push("SameSite");
+        }
+        if !missing.is_empty() {
+            out.push(finding(
+                &format!("cookie-{}", name.to_ascii_lowercase()),
+                url,
+                format!("Cookie {name} missing {}", missing.join(", ")),
+                format!(
+                    "The Set-Cookie for {name} is missing: {}.",
+                    missing.join(", ")
+                ),
+            ));
+        }
+    }
+
+    // TLS, only when the probe saw it.
+    if let Some(tls) = &info.tls {
+        let weak = matches!(tls.protocol.as_str(), "TLS 1.0" | "TLS 1.1" | "SSL 3.0");
+        if weak {
+            out.push(finding(
+                "tls-version",
+                url,
+                format!("Weak TLS: {}", tls.protocol),
+                format!(
+                    "The connection negotiated {}, which is deprecated.",
+                    tls.protocol
+                ),
+            ));
+        }
+        if let Some(days) = tls.cert_expires_in_days {
+            if days < 0 {
+                out.push(finding(
+                    "cert-expired",
+                    url,
+                    "TLS certificate expired".into(),
+                    format!("The leaf certificate expired {} day(s) ago.", -days),
+                ));
+            } else if days <= 14 {
+                out.push(finding(
+                    "cert-expiring",
+                    url,
+                    "TLS certificate expiring soon".into(),
+                    format!("The leaf certificate expires in {days} day(s)."),
+                ));
+            }
+        }
+    }
+
+    out
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(max).collect();
+        format!("{t}…")
+    }
+}
+
+/// Fetch and analyze each target in turn. Targets must already be
+/// scope-authorized by the caller; this does not consult a scope itself.
+pub async fn run_passive<P: WebProbe>(
+    probe: &P,
+    targets: &[String],
+    progress: &dyn DastProgress,
+) -> Result<Vec<Finding>, DastError> {
+    let mut all = Vec::new();
+    for url in targets {
+        progress.step(&format!("dast: fetching {url}"));
+        let info = probe.fetch(url).await?;
+        let mut found = analyze(url, &info);
+        progress.step(&format!("dast: {url} \u{2192} {} finding(s)", found.len()));
+        all.append(&mut found);
+    }
+    Ok(all)
+}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn resp(headers: &[(&str, &str)]) -> ResponseInfo {
+        ResponseInfo {
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            tls: None,
+        }
+    }
+
     #[test]
-    fn stub_compiles() {
-        assert_eq!(super::VERSION, env!("CARGO_PKG_VERSION"));
+    fn a_bare_response_flags_the_missing_headers() {
+        let f = analyze("https://example.com", &resp(&[]));
+        let titles: Vec<_> = f.iter().map(|x| x.title.as_str()).collect();
+        assert!(
+            titles
+                .iter()
+                .any(|t| t.contains("strict-transport-security"))
+        );
+        assert!(titles.iter().any(|t| t.contains("content-security-policy")));
+        assert!(titles.iter().any(|t| t.contains("clickjacking")));
+        // Passive => every finding is Low.
+        assert!(f.iter().all(|x| x.severity == Severity::Low));
+    }
+
+    #[test]
+    fn a_well_configured_response_is_quiet() {
+        let f = analyze(
+            "https://example.com",
+            &resp(&[
+                ("strict-transport-security", "max-age=63072000"),
+                (
+                    "content-security-policy",
+                    "default-src 'self'; frame-ancestors 'none'",
+                ),
+                ("x-content-type-options", "nosniff"),
+                ("referrer-policy", "no-referrer"),
+                ("permissions-policy", "geolocation=()"),
+                ("cross-origin-opener-policy", "same-origin"),
+            ]),
+        );
+        assert!(
+            f.is_empty(),
+            "expected no findings, got {:?}",
+            f.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn plain_http_is_flagged() {
+        let f = analyze("http://example.com", &resp(&[]));
+        assert!(f.iter().any(|x| x.title.contains("plain HTTP")));
+    }
+
+    #[test]
+    fn an_insecure_cookie_is_flagged_but_a_hardened_one_is_not() {
+        let bad = analyze("https://e.com", &resp(&[("set-cookie", "sid=abc; Path=/")]));
+        assert!(
+            bad.iter()
+                .any(|x| x.title.contains("sid") && x.title.contains("Secure"))
+        );
+        let good = analyze(
+            "https://e.com",
+            &resp(&[("set-cookie", "sid=abc; Secure; HttpOnly; SameSite=Lax")]),
+        );
+        assert!(!good.iter().any(|x| x.title.contains("sid")));
+    }
+
+    #[test]
+    fn a_version_banner_is_flagged_but_a_bare_name_is_not() {
+        let v = analyze("https://e.com", &resp(&[("server", "nginx/1.21.0")]));
+        assert!(v.iter().any(|x| x.title.contains("server")));
+        let bare = analyze("https://e.com", &resp(&[("server", "nginx")]));
+        assert!(!bare.iter().any(|x| x.title.contains("server")));
+    }
+
+    #[test]
+    fn a_weak_tls_version_and_expired_cert_are_flagged() {
+        let mut r = resp(&[]);
+        r.tls = Some(TlsInfo {
+            protocol: "TLS 1.0".into(),
+            cert_expires_in_days: Some(-3),
+        });
+        let f = analyze("https://e.com", &r);
+        assert!(f.iter().any(|x| x.title.contains("Weak TLS")));
+        assert!(f.iter().any(|x| x.title.contains("expired")));
+    }
+
+    #[test]
+    fn the_fingerprint_is_stable_across_runs_and_query_strings() {
+        assert_eq!(
+            fp("hsts", "https://x.com/a?t=1"),
+            fp("hsts", "https://x.com/b?t=2")
+        );
+        assert_ne!(fp("hsts", "https://x.com"), fp("csp", "https://x.com"));
+    }
+
+    #[tokio::test]
+    async fn run_passive_collects_across_targets() {
+        struct P;
+        impl WebProbe for P {
+            async fn fetch(&self, _url: &str) -> Result<ResponseInfo, DastError> {
+                Ok(ResponseInfo::default())
+            }
+        }
+        let f = run_passive(
+            &P,
+            &["https://a.com".into(), "https://b.com".into()],
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+        assert!(!f.is_empty());
     }
 }

@@ -1510,6 +1510,7 @@ dependencies = [
  "clap",
  "redclaw-agentred",
  "redclaw-core",
+ "redclaw-dast",
  "redclaw-egress",
  "redclaw-report",
  "redclaw-sast",
@@ -1537,7 +1538,11 @@ dependencies = [
 name = "redclaw-dast"
 version = "0.0.0"
 dependencies = [
+ "hex",
+ "redclaw-core",
+ "sha2",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

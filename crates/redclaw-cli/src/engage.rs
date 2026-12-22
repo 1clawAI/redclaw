@@ -69,6 +69,7 @@ use std::time::Duration;
 pub enum Kind {
     Sast,
     Agentred,
+    Dast,
 }
 
 /// What an agent-red target speaks.
@@ -205,6 +206,8 @@ pub struct EngagementPlan {
     pub sast: Option<SastPlan>,
     #[serde(default)]
     pub agentred: Option<AgentredPlan>,
+    #[serde(default)]
+    pub dast: Option<DastPlan>,
 }
 
 /// The `data:` payloads of a server-sent-events body, in order.
@@ -637,7 +640,93 @@ pub async fn run_plan_with(
             }
             run_agentred(ar, allow_techniques, progress).await
         }
+        Kind::Dast => {
+            let dp = plan
+                .dast
+                .as_ref()
+                .context("kind=dast requires a `dast` section")?;
+            // Every target must be named by the signed scope, checked before
+            // any request, so a signed run cannot be aimed at another host.
+            for t in &dp.targets {
+                require_in_scope(&scope, "web target", t)?;
+            }
+            run_dast(dp, progress).await
+        }
     }
+}
+
+#[cfg(feature = "http-target")]
+async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Finding>> {
+    use redclaw_dast::{DastProgress, WebProbe};
+
+    struct ReqwestProbe {
+        client: reqwest::Client,
+    }
+    impl WebProbe for ReqwestProbe {
+        async fn fetch(
+            &self,
+            url: &str,
+        ) -> Result<redclaw_dast::ResponseInfo, redclaw_dast::DastError> {
+            let resp =
+                self.client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| redclaw_dast::DastError::Probe {
+                        url: url.to_string(),
+                        source: Box::new(e),
+                    })?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            // Passive: we do not read or exploit the body.
+            Ok(redclaw_dast::ResponseInfo {
+                status,
+                headers,
+                tls: None,
+            })
+        }
+    }
+
+    // One request per target, no redirects, short timeout. Passive only.
+    let probe = ReqwestProbe {
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .user_agent("redclaw-dast")
+            .build()
+            .context("building the web probe client")?,
+    };
+
+    struct Prog<'a>(&'a dyn ProgressSink);
+    impl DastProgress for Prog<'_> {
+        fn step(&self, message: &str) {
+            self.0.emit(&step(message.to_string(), None));
+        }
+    }
+
+    let findings = redclaw_dast::run_passive(&probe, &dp.targets, &Prog(progress))
+        .await
+        .context("running passive web checks")?;
+    progress.emit(&step(
+        "dast: passive checks complete".into(),
+        Some(format!(
+            "targets: {}, findings: {}",
+            dp.targets.len(),
+            findings.len()
+        )),
+    ));
+    Ok(findings)
+}
+
+#[cfg(not(feature = "http-target"))]
+async fn run_dast(_dp: &DastPlan, _progress: &dyn ProgressSink) -> Result<Vec<Finding>> {
+    bail!(
+        "this build has no HTTP client: rebuild with `--features http-target`          to run passive web checks (the default AGPL build ships TLS-free)"
+    )
 }
 
 #[cfg(feature = "http-target")]
@@ -728,6 +817,13 @@ async fn run_agentred(
     )
 }
 
+/// A passive web-check engagement: one or more target URLs. The engine fetches
+/// each once and reads headers/cookies/TLS; it sends no payloads.
+#[derive(Debug, Deserialize, Clone)]
+pub struct DastPlan {
+    pub targets: Vec<String>,
+}
+
 /// Reject any technique name that is not in the default agent-red suite, listing
 /// the valid names on error.
 fn validate_technique_names(techniques: &[String]) -> Result<()> {
@@ -762,9 +858,12 @@ pub async fn run_from_file(
     if matches!(plan.kind, Kind::Agentred) && plan.agentred.is_none() {
         bail!("kind=agentred requires an `agentred` section");
     }
+    if matches!(plan.kind, Kind::Dast) && plan.dast.is_none() {
+        bail!("kind=dast requires a `dast` section");
+    }
     if !techniques.is_empty() {
-        if matches!(plan.kind, Kind::Sast) {
-            bail!("--technique applies to agent-red engagements only, not kind=sast");
+        if !matches!(plan.kind, Kind::Agentred) {
+            bail!("--technique applies to agent-red engagements only");
         }
         validate_technique_names(techniques)?;
     }
@@ -820,6 +919,7 @@ mod tests {
             authorization: auth,
             sast,
             agentred: None,
+            dast: None,
         }
     }
 
@@ -933,6 +1033,7 @@ mod tests {
                 },
                 adaptive: None,
             }),
+            dast: None,
         };
         let findings = run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
             .await
@@ -970,6 +1071,7 @@ mod tests {
                 repo: None,
             }),
             agentred: None,
+            dast: None,
         };
         assert!(
             run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
