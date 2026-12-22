@@ -1,15 +1,20 @@
-//! redclaw-dast — passive dynamic web checks.
+//! redclaw-dast — dynamic web checks.
 //!
-//! Scope: **passive only.** The engine makes at most one ordinary request per
-//! target (the client the CLI injects) and reads what any browser would see:
-//! the response status, the headers, the cookies, and the URL scheme. It sends
-//! no payloads, follows no redirects, fuzzes nothing, and never tries to make
-//! the target do anything. Active exploitation is deliberately out of scope.
+//! **The engine opens no socket itself.** Two sources feed it:
 //!
-//! Because nothing is exploited, every finding is proof-of-exploit
-//! [`PoE::Observed`], so severity is capped at [`Severity::Low`] on
-//! construction. The title and detail carry the specifics; the low severity is
-//! the honest statement that a weakness was *observed*, not *proven*.
+//! 1. *Passive* ([`analyze`] / [`run_passive`]): the CLI injects a [`WebProbe`]
+//!    that makes at most one ordinary request per target and reads what any
+//!    browser would see — status, headers, cookies, URL scheme. No payloads, no
+//!    redirects, no fuzzing. Every passive finding is [`PoE::Observed`], capped
+//!    at [`Severity::Low`] on construction: a weakness was *observed*, not
+//!    *proven*.
+//! 2. *Active* ([`map_nuclei_line`]): the CLI's `http-target` build shells out
+//!    to `nuclei` (non-intrusive template folders only) and hands the JSONL
+//!    output here one line at a time. The mapping is pure — a line of JSON in, a
+//!    `Finding` out — so this crate still touches no network. A nuclei match is
+//!    active evidence the condition is present, so these are [`PoE::Reproduced`]
+//!    (reproduced by probing), capped at [`Severity::High`] rather than claiming
+//!    full exploitation.
 #![forbid(unsafe_code)]
 
 use redclaw_core::model::Finding;
@@ -295,6 +300,110 @@ pub async fn run_passive<P: WebProbe>(
     Ok(all)
 }
 
+// ── active web probing (nuclei) ───────────────────────────────────────────
+//
+// The engine still opens no socket: the runner shells out to `nuclei` (in the
+// CLI's `http-target` build) and feeds the JSONL lines here one at a time. This
+// function is pure — a line of JSON in, a `Finding` out — so it is fully unit-
+// testable without a network or the `nuclei` binary. A nuclei match is active
+// evidence the condition is really present, so these are `PoE::Reproduced`
+// (the engine reproduced the weakness by probing), which caps severity at High
+// rather than claiming full exploitation.
+
+/// Map a nuclei severity string to ours. Unknown or empty maps to `Info`.
+fn nuclei_severity(s: &str) -> Severity {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "critical" => Severity::Critical,
+        "high" => Severity::High,
+        "medium" => Severity::Medium,
+        "low" => Severity::Low,
+        _ => Severity::Info,
+    }
+}
+
+/// Map one line of `nuclei -jsonl` output to a [`Finding`]. Returns `None` for a
+/// blank line or one that is not valid JSON, so a partial/corrupt output file
+/// never aborts the run. `host` is the target the line came from, used for a
+/// stable per-host fingerprint and as the URL fallback.
+pub fn map_nuclei_line(host: &str, line: &str) -> Option<Finding> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let info = v.get("info");
+    let sev = info
+        .and_then(|i| i.get("severity"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("info");
+    let template = v
+        .get("template-id")
+        .and_then(|t| t.as_str())
+        .unwrap_or("nuclei");
+    let matcher = v.get("matcher-name").and_then(|m| m.as_str()).unwrap_or("");
+    // One template can match several ways (e.g. one per missing header); keep
+    // them apart so each matcher is its own finding and fingerprint.
+    let rule = if matcher.is_empty() {
+        template.to_string()
+    } else {
+        format!("{template}:{matcher}")
+    };
+    let name = info
+        .and_then(|i| i.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or(template);
+    let title = if matcher.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}: {matcher}")
+    };
+    let matched_at = v
+        .get("matched-at")
+        .or_else(|| v.get("url"))
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://{host}/"));
+    let desc: String = info
+        .and_then(|i| i.get("description"))
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(1500)
+        .collect();
+    let extracted: String = v
+        .get("extracted-results")
+        .and_then(|e| e.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+        .chars()
+        .take(600)
+        .collect();
+    let mut detail = format!("nuclei `{rule}` matched at {matched_at}");
+    if !desc.is_empty() {
+        detail.push_str("\n\n");
+        detail.push_str(&desc);
+    }
+    if !extracted.is_empty() {
+        detail.push_str("\n\nExtracted: ");
+        detail.push_str(&extracted);
+    }
+    Some(
+        Finding::new(
+            fp(&rule, host),
+            title,
+            "web-active",
+            PoE::Reproduced,
+            nuclei_severity(sev),
+        )
+        .with_detail(detail),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,5 +522,50 @@ mod tests {
         .await
         .unwrap();
         assert!(!f.is_empty());
+    }
+
+    #[test]
+    fn nuclei_line_maps_to_a_reproduced_finding() {
+        let line = r#"{"template-id":"git-config","matcher-name":"","info":{"name":"Exposed .git config","severity":"high","description":"A .git/config was served."},"matched-at":"https://x.com/.git/config","extracted-results":["[core]"]}"#;
+        let f = map_nuclei_line("x.com", line).expect("should map");
+        assert_eq!(f.category, "web-active");
+        assert_eq!(f.poe, PoE::Reproduced);
+        // high survives the Reproduced cap (which is High).
+        assert_eq!(f.severity, Severity::High);
+        assert!(f.title.contains("Exposed .git config"));
+        assert!(f.detail.as_deref().unwrap().contains("git-config"));
+    }
+
+    #[test]
+    fn nuclei_critical_is_capped_to_high_by_reproduced_poe() {
+        let line = r#"{"template-id":"takeover","info":{"name":"Dangling CNAME","severity":"critical"}}"#;
+        let f = map_nuclei_line("x.com", line).expect("should map");
+        // A probe match is Reproduced, not Proven, so critical caps to High.
+        assert_eq!(f.severity, Severity::High);
+    }
+
+    #[test]
+    fn nuclei_matcher_name_forks_the_fingerprint() {
+        let a = r#"{"template-id":"headers","matcher-name":"csp","info":{"name":"Headers","severity":"low"}}"#;
+        let b = r#"{"template-id":"headers","matcher-name":"hsts","info":{"name":"Headers","severity":"low"}}"#;
+        let fa = map_nuclei_line("x.com", a).unwrap();
+        let fb = map_nuclei_line("x.com", b).unwrap();
+        assert_ne!(fa.fingerprint, fb.fingerprint, "each matcher is its own finding");
+    }
+
+    #[test]
+    fn blank_or_invalid_nuclei_lines_are_skipped() {
+        assert!(map_nuclei_line("x.com", "").is_none());
+        assert!(map_nuclei_line("x.com", "   ").is_none());
+        assert!(map_nuclei_line("x.com", "not json").is_none());
+    }
+
+    #[test]
+    fn nuclei_line_falls_back_when_fields_missing() {
+        let f = map_nuclei_line("x.com", "{}").expect("empty object still maps");
+        assert_eq!(f.severity, Severity::Info);
+        assert_eq!(f.poe, PoE::Reproduced);
+        // URL falls back to the host.
+        assert!(f.detail.as_deref().unwrap().contains("https://x.com/"));
     }
 }

@@ -708,7 +708,7 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
         }
     }
 
-    let findings = redclaw_dast::run_passive(&probe, &dp.targets, &Prog(progress))
+    let mut findings = redclaw_dast::run_passive(&probe, &dp.targets, &Prog(progress))
         .await
         .context("running passive web checks")?;
     progress.emit(&step(
@@ -719,7 +719,126 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
             findings.len()
         )),
     ));
+    // Active probing (nuclei), best-effort. Targets are already ROE-scope
+    // checked upstream; the runner's network also refuses private ranges.
+    let mut active = run_nuclei_active(&dp.targets, progress).await;
+    findings.append(&mut active);
     Ok(findings)
+}
+
+/// Non-intrusive nuclei template folders and the tags we never run — the same
+/// "only look, never exploit" set the legacy scan probe used.
+#[cfg(feature = "http-target")]
+const NUCLEI_TEMPLATE_DIRS: &[&str] =
+    &["http/exposures", "http/misconfiguration", "http/takeovers", "ssl"];
+#[cfg(feature = "http-target")]
+const NUCLEI_EXCLUDED_TAGS: &str = "intrusive,dos,fuzz,fuzzing,bruteforce,brute-force,\
+default-login,oast,rce,sqli,xss,lfi,rfi,ssrf,xxe,ssti,injection,file-upload,\
+deserialization,auth-bypass,kev,cve";
+
+/// Return the host[:port] of a target URL, for a stable per-host fingerprint.
+#[cfg(feature = "http-target")]
+fn target_host(url: &str) -> &str {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+}
+
+/// Run `nuclei` against each target and map its JSONL output to findings.
+///
+/// Best-effort: if `nuclei` is not installed the DAST engagement stays passive
+/// (a progress note says so and no finding is lost). The engine itself opens no
+/// socket — nuclei is a separate process and [`redclaw_dast::map_nuclei_line`]
+/// only parses its output. Templates come from `$NUCLEI_TEMPLATES` (default
+/// `/opt/nuclei-templates`), and only the non-intrusive folders above run.
+#[cfg(feature = "http-target")]
+async fn run_nuclei_active(targets: &[String], progress: &dyn ProgressSink) -> Vec<Finding> {
+    use tokio::process::Command;
+
+    // Probe for the binary once; skip quietly (passive-only) when it is absent.
+    if Command::new("nuclei")
+        .arg("-version")
+        .output()
+        .await
+        .is_err()
+    {
+        progress.emit(&step(
+            "dast: nuclei not installed, passive checks only".into(),
+            None,
+        ));
+        return Vec::new();
+    }
+
+    let templates = std::env::var("NUCLEI_TEMPLATES").unwrap_or_else(|_| "/opt/nuclei-templates".into());
+    let template_arg = NUCLEI_TEMPLATE_DIRS
+        .iter()
+        .map(|d| format!("{templates}/{d}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut out = Vec::new();
+    for url in targets {
+        let host = target_host(url);
+        progress.emit(&step(format!("dast: active scan of {host}"), None));
+        let out_path = std::env::temp_dir().join(format!(
+            "redclaw-nuclei-{}-{}.jsonl",
+            std::process::id(),
+            fp_short(host)
+        ));
+        let mut cmd = Command::new("nuclei");
+        cmd.args([
+            "-u", url,
+            "-jsonl", "-o",
+        ])
+        .arg(&out_path)
+        .args([
+            "-silent",
+            "-t", &template_arg,
+            "-etags", NUCLEI_EXCLUDED_TAGS,
+            "-rl", "5", "-c", "5", "-bs", "5", "-timeout", "10", "-retries", "1",
+            "-H", "User-Agent: redclaw-dast",
+            "-no-interactsh", "-disable-update-check", "-duc", "-ni",
+            "-max-host-error", "30",
+            "-severity", "info,low,medium,high,critical",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+        // Cap the whole scan; keep whatever landed in the file on timeout.
+        let fut = cmd.status();
+        let _ = tokio::time::timeout(Duration::from_secs(18 * 60), fut).await;
+
+        if let Ok(text) = tokio::fs::read_to_string(&out_path).await {
+            let before = out.len();
+            for line in text.lines() {
+                if let Some(f) = redclaw_dast::map_nuclei_line(host, line) {
+                    out.push(f);
+                }
+            }
+            progress.emit(&step(
+                format!("dast: {host} \u{2192} {} active finding(s)", out.len() - before),
+                None,
+            ));
+        }
+        let _ = tokio::fs::remove_file(&out_path).await;
+    }
+    progress.emit(&step(
+        "dast: active checks complete".into(),
+        Some(format!("findings: {}", out.len())),
+    ));
+    out
+}
+
+/// Short, filesystem-safe digest of a host for a temp filename.
+#[cfg(feature = "http-target")]
+fn fp_short(host: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    host.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 #[cfg(not(feature = "http-target"))]

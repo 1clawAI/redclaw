@@ -13,6 +13,7 @@ redclaw-core = { path = "../redclaw-core" }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
