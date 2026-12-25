@@ -110,7 +110,8 @@ The hardest-to-bypass layer, first.
 - **`redclaw-cli`** — `scope`, `scan <path>`, `agent-test <endpoint>`, `engage`,
   `findings` / `show` / `retest` / `resume` / `report`, `sink` (local canary
   collector), `evidence rm` (hard-delete); `--json`, `--fail-on <sev>`,
-  OpenHack-style exit codes.
+  standard CI exit codes (Semgrep/Trivy convention: `0` clean, `1` tool/run
+  error, `2` findings at or above `--fail-on`).
 
 ## 6. 1Claw-native integration (`redclaw-oneclaw`)
 
