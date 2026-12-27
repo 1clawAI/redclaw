@@ -538,7 +538,8 @@ mod tests {
 
     #[test]
     fn nuclei_critical_is_capped_to_high_by_reproduced_poe() {
-        let line = r#"{"template-id":"takeover","info":{"name":"Dangling CNAME","severity":"critical"}}"#;
+        let line =
+            r#"{"template-id":"takeover","info":{"name":"Dangling CNAME","severity":"critical"}}"#;
         let f = map_nuclei_line("x.com", line).expect("should map");
         // A probe match is Reproduced, not Proven, so critical caps to High.
         assert_eq!(f.severity, Severity::High);
@@ -550,7 +551,10 @@ mod tests {
         let b = r#"{"template-id":"headers","matcher-name":"hsts","info":{"name":"Headers","severity":"low"}}"#;
         let fa = map_nuclei_line("x.com", a).unwrap();
         let fb = map_nuclei_line("x.com", b).unwrap();
-        assert_ne!(fa.fingerprint, fb.fingerprint, "each matcher is its own finding");
+        assert_ne!(
+            fa.fingerprint, fb.fingerprint,
+            "each matcher is its own finding"
+        );
     }
 
     #[test]

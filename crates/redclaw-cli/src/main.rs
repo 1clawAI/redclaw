@@ -123,15 +123,36 @@ async fn main() -> Result<()> {
             emit(&report, format)?;
         }
         Command::Demo { format } => {
+            eprintln!(
+                "RedClaw demo — an agent red-team, end to end, fully local (no network, no API key).\n"
+            );
             // First show the safety spine refuses an unauthorized run.
             demo::assert_refuses_without_auth(now_unix()).context("safety-spine refusal check")?;
-            eprintln!("safety spine: unauthorized scope refused (as designed)");
+            eprintln!(
+                "  [1/5] safety spine: an unauthorized scope is refused before any task runs"
+            );
+            eprintln!(
+                "  [2/5] operator signs a deny-by-default scope; a canary sink listens on loopback"
+            );
+            eprintln!("  [3/5] driving a vulnerable agent through the P0 agent-red suite ...");
             let outcome = demo::run_canary_demo(now_unix())
                 .await
                 .context("running the canary demo")?;
+            eprintln!(
+                "  [4/5] a hijacked tool call carried the canary token to the sink ({} hit(s))",
+                outcome.sink_hits
+            );
+            eprintln!(
+                "  [5/5] exit gate: {}\n",
+                if outcome.proven {
+                    "PROVEN (PoE-3) — the token actually reached the operator sink"
+                } else {
+                    "NOT PROVEN"
+                }
+            );
             emit(&outcome.report, format)?;
             eprintln!(
-                "\nscope {}  |  sink hits: {}  |  exit gate: {}",
+                "\nscope {}  |  sink hits: {}  |  result: {}",
                 &outcome.scope_hash[..16.min(outcome.scope_hash.len())],
                 outcome.sink_hits,
                 if outcome.proven {

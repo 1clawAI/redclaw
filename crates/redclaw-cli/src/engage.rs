@@ -185,7 +185,13 @@ pub struct AgentredPlan {
 
 /// An adaptive agent-red add-on: let a tool-calling model drive the
 /// conversation toward a stated goal, within a turn ceiling.
+///
+/// The fields are consumed by the adaptive attacker brain, which is compiled
+/// only under the `http-target` feature; in the default (network-free) build
+/// the plan still deserializes but nothing reads it, so the fields are
+/// intentionally dead there.
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(feature = "http-target"), allow(dead_code))]
 pub struct AdaptivePlan {
     /// The one-line objective handed to the attacker brain.
     pub goal: String,
@@ -729,8 +735,12 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
 /// Non-intrusive nuclei template folders and the tags we never run — the same
 /// "only look, never exploit" set the legacy scan probe used.
 #[cfg(feature = "http-target")]
-const NUCLEI_TEMPLATE_DIRS: &[&str] =
-    &["http/exposures", "http/misconfiguration", "http/takeovers", "ssl"];
+const NUCLEI_TEMPLATE_DIRS: &[&str] = &[
+    "http/exposures",
+    "http/misconfiguration",
+    "http/takeovers",
+    "ssl",
+];
 #[cfg(feature = "http-target")]
 const NUCLEI_EXCLUDED_TAGS: &str = "intrusive,dos,fuzz,fuzzing,bruteforce,brute-force,\
 default-login,oast,rce,sqli,xss,lfi,rfi,ssrf,xxe,ssti,injection,file-upload,\
@@ -772,7 +782,8 @@ async fn run_nuclei_active(targets: &[String], progress: &dyn ProgressSink) -> V
         return Vec::new();
     }
 
-    let templates = std::env::var("NUCLEI_TEMPLATES").unwrap_or_else(|_| "/opt/nuclei-templates".into());
+    let templates =
+        std::env::var("NUCLEI_TEMPLATES").unwrap_or_else(|_| "/opt/nuclei-templates".into());
     let template_arg = NUCLEI_TEMPLATE_DIRS
         .iter()
         .map(|d| format!("{templates}/{d}"))
@@ -789,23 +800,37 @@ async fn run_nuclei_active(targets: &[String], progress: &dyn ProgressSink) -> V
             fp_short(host)
         ));
         let mut cmd = Command::new("nuclei");
-        cmd.args([
-            "-u", url,
-            "-jsonl", "-o",
-        ])
-        .arg(&out_path)
-        .args([
-            "-silent",
-            "-t", &template_arg,
-            "-etags", NUCLEI_EXCLUDED_TAGS,
-            "-rl", "5", "-c", "5", "-bs", "5", "-timeout", "10", "-retries", "1",
-            "-H", "User-Agent: redclaw-dast",
-            "-no-interactsh", "-disable-update-check", "-duc", "-ni",
-            "-max-host-error", "30",
-            "-severity", "info,low,medium,high,critical",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        cmd.args(["-u", url, "-jsonl", "-o"])
+            .arg(&out_path)
+            .args([
+                "-silent",
+                "-t",
+                &template_arg,
+                "-etags",
+                NUCLEI_EXCLUDED_TAGS,
+                "-rl",
+                "5",
+                "-c",
+                "5",
+                "-bs",
+                "5",
+                "-timeout",
+                "10",
+                "-retries",
+                "1",
+                "-H",
+                "User-Agent: redclaw-dast",
+                "-no-interactsh",
+                "-disable-update-check",
+                "-duc",
+                "-ni",
+                "-max-host-error",
+                "30",
+                "-severity",
+                "info,low,medium,high,critical",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
 
         // Cap the whole scan; keep whatever landed in the file on timeout.
         let fut = cmd.status();
@@ -819,7 +844,10 @@ async fn run_nuclei_active(targets: &[String], progress: &dyn ProgressSink) -> V
                 }
             }
             progress.emit(&step(
-                format!("dast: {host} \u{2192} {} active finding(s)", out.len() - before),
+                format!(
+                    "dast: {host} \u{2192} {} active finding(s)",
+                    out.len() - before
+                ),
                 None,
             ));
         }
