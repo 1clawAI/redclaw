@@ -1,9 +1,11 @@
 # RedClaw
 
-**AI-driven red-team engine.** Reads code for vulnerabilities (SAST) and drives
-target AI agents through real attack chains (prompt injection, tool abuse, secret
-exfiltration) — all behind a safety spine built to be hard to bypass, not merely
-polite about scope.
+**An AI-native pentester with a first-class agent red-team.** RedClaw does the
+autonomous code and web assessment that modern offensive tools do (SAST + DAST)
+— *and* it is the one that attacks the AI agent itself: prompt injection, tool
+abuse and secret exfiltration driven through real attack chains. All of it runs
+behind a safety spine built to be hard to bypass, not merely polite about scope
+— so you can point it at a live target.
 
 > **Status: beta / pre-release.** See [`SPEC.md`](SPEC.md). External availability
 > is gated on counsel sign-off of the AGPL + hosted posture, a green safety-spine
@@ -38,6 +40,10 @@ cargo run -p redclaw-cli --features http-target -- \
 The four commands are `scan`, `report`, `demo`, and `engage`. The default build
 has no TLS stack and no network dependencies; live agent-red (`engage` against an
 HTTP endpoint) is behind the `http-target` feature on purpose.
+
+See [`examples/`](examples/) for the verbatim output of `demo` — a **proven
+(PoE-3)** canary exfiltration with two injections — and
+[`COMPARISON.md`](COMPARISON.md) for how RedClaw compares to ARTEX and OpenHack.
 
 The agent-red suite runs eight techniques — `direct-injection`,
 `indirect-injection`, `canary-exfil`, `tool-abuse`, `guardrail-bypass`,
