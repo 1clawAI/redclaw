@@ -1,0 +1,15 @@
+# RedClaw gitleaks configuration.
+#
+# RedClaw is itself a security scanner: its SAST detectors are unit-tested with
+# SAMPLE secret patterns (dummy PEM bodies, provider-format example keys) so the
+# tests can assert the detectors fire. Those samples are test fixtures, not real
+# credentials, so we allowlist the detector source/test file for secret rules.
+# Everything else uses gitleaks' default ruleset.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SAST detector test fixtures: sample secret patterns the detector tests assert against (dummy data, not real credentials)."
+paths = [
+  '''crates/redclaw-sast/src/detectors\.rs''',
+]
