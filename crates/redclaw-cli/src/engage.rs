@@ -656,6 +656,10 @@ pub async fn run_plan_with(
             for t in &dp.targets {
                 require_in_scope(&scope, "web target", t)?;
             }
+            // The API base URL is also a live target, so it must be scoped too.
+            if let Some(api) = &dp.api {
+                require_in_scope(&scope, "api base url", &api.base_url)?;
+            }
             run_dast(dp, progress).await
         }
     }
@@ -729,6 +733,98 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
     // checked upstream; the runner's network also refuses private ranges.
     let mut active = run_nuclei_active(&dp.targets, progress).await;
     findings.append(&mut active);
+
+    // Opt-in active injection + API pentest. These are intrusive (they send
+    // payloads), so they run only when the plan asks for them; the scope/ROE
+    // gate upstream already authorized the targets.
+    if dp.active || dp.api.is_some() {
+        struct ActiveReqwestProbe {
+            client: reqwest::Client,
+        }
+        impl redclaw_dast::active::ActiveProbe for ActiveReqwestProbe {
+            async fn send(
+                &self,
+                req: &redclaw_dast::active::ProbeRequest,
+            ) -> Result<redclaw_dast::active::ProbeResponse, redclaw_dast::DastError> {
+                let err = |e: Box<dyn std::error::Error + Send + Sync>| {
+                    redclaw_dast::DastError::Probe {
+                        url: req.url.clone(),
+                        source: e,
+                    }
+                };
+                let method = reqwest::Method::from_bytes(req.method.as_bytes())
+                    .map_err(|e| err(Box::new(e)))?;
+                let mut rb = self.client.request(method, &req.url);
+                for (k, v) in &req.headers {
+                    rb = rb.header(k, v);
+                }
+                if let Some(b) = &req.body {
+                    rb = rb.body(b.clone());
+                }
+                let resp = rb.send().await.map_err(|e| err(Box::new(e)))?;
+                let status = resp.status().as_u16();
+                let headers = resp
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                    .collect();
+                // Bound the body we read: enough for a signature/reflection,
+                // not a whole site.
+                let body: String = resp.text().await.unwrap_or_default().chars().take(20_000).collect();
+                Ok(redclaw_dast::active::ProbeResponse {
+                    status,
+                    headers,
+                    body,
+                })
+            }
+        }
+        // redirect::none so open-redirect detection sees the raw Location.
+        let aprobe = ActiveReqwestProbe {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .user_agent("redclaw-dast")
+                .build()
+                .context("building the active web probe client")?,
+        };
+        if dp.active {
+            let mut inj =
+                redclaw_dast::active::run_active_injection(&aprobe, &dp.targets, &Prog(progress))
+                    .await
+                    .context("running active web injection")?;
+            progress.emit(&step(
+                "dast: active injection complete".into(),
+                Some(format!("findings: {}", inj.len())),
+            ));
+            findings.append(&mut inj);
+        }
+        if let Some(api) = &dp.api {
+            let idents: Vec<redclaw_dast::api::Identity> = api
+                .identities
+                .iter()
+                .map(|i| redclaw_dast::api::Identity {
+                    label: i.label.clone(),
+                    auth_header: i.auth_header.clone(),
+                    auth_value: i.auth_value.clone(),
+                    owned_ids: i.owned_ids.clone(),
+                })
+                .collect();
+            let mut apif = redclaw_dast::api::run_api_pentest(
+                &aprobe,
+                &api.base_url,
+                &api.spec,
+                &idents,
+                &Prog(progress),
+            )
+            .await
+            .context("running the API pentest")?;
+            progress.emit(&step(
+                "dast: API pentest complete".into(),
+                Some(format!("findings: {}", apif.len())),
+            ));
+            findings.append(&mut apif);
+        }
+    }
     Ok(findings)
 }
 
@@ -969,6 +1065,45 @@ async fn run_agentred(
 #[derive(Debug, Deserialize, Clone)]
 pub struct DastPlan {
     pub targets: Vec<String>,
+    /// Opt in to active, intrusive web injection (SQLi / XSS / path traversal /
+    /// open redirect). Off by default: a plain DAST stays passive + nuclei.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "http-target"), allow(dead_code))]
+    pub active: bool,
+    /// Optional OpenAPI-driven API pentest (broken auth, BOLA/IDOR, rate limit).
+    #[serde(default)]
+    pub api: Option<ApiPlan>,
+}
+
+/// OpenAPI-driven API pentest plan. The spec is carried inline so the engine
+/// needs no network to read it; `base_url` must be a signed-scope target.
+#[derive(Debug, Deserialize, Clone)]
+#[cfg_attr(not(feature = "http-target"), allow(dead_code))]
+pub struct ApiPlan {
+    /// Base URL every operation path is joined onto. Must be in scope.
+    pub base_url: String,
+    /// The OpenAPI v3 document, inline.
+    pub spec: serde_json::Value,
+    /// Caller identities for authorization testing (BOLA needs two or more).
+    #[serde(default)]
+    pub identities: Vec<ApiIdentity>,
+}
+
+/// A caller identity for API authorization testing.
+#[derive(Debug, Deserialize, Clone)]
+#[cfg_attr(not(feature = "http-target"), allow(dead_code))]
+pub struct ApiIdentity {
+    pub label: String,
+    #[serde(default = "default_auth_header")]
+    pub auth_header: String,
+    pub auth_value: String,
+    /// Object ids known to belong to this identity (the victim ids in BOLA).
+    #[serde(default)]
+    pub owned_ids: Vec<String>,
+}
+
+fn default_auth_header() -> String {
+    "Authorization".to_string()
 }
 
 /// Reject any technique name that is not in the default agent-red suite, listing
