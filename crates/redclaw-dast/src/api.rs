@@ -1,0 +1,394 @@
+//! OpenAPI-driven API pentest.
+//!
+//! Given an OpenAPI (v3) document and a base URL, this module enumerates the
+//! declared operations and probes them for the API-specific weaknesses generic
+//! web scanners miss: **broken authentication** (a secured operation answering
+//! an unauthenticated caller), **broken object-level authorization** (BOLA /
+//! IDOR — one identity reading another's objects), and **missing rate limiting**.
+//!
+//! Same contract as the rest of the crate: the engine opens no socket. Parsing
+//! and the verdict functions are pure; the orchestrator drives an injected
+//! [`ActiveProbe`]. Detection stays conservative — BOLA is only ever reported
+//! against object ids the engagement declared as belonging to *another*
+//! identity, so a hit is a real cross-tenant read, not a guess.
+#![allow(clippy::result_large_err)]
+
+use crate::active::{ActiveProbe, ProbeRequest, ProbeResponse};
+use crate::{DastError, DastProgress};
+use redclaw_core::model::Finding;
+use redclaw_core::{PoE, Severity};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// One operation parsed from the spec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiEndpoint {
+    pub method: String,
+    /// Path template as written in the spec, e.g. `/users/{id}`.
+    pub path: String,
+    /// Whether the operation requires authentication (operation-level security,
+    /// or the document-level default when the operation declares none).
+    pub secured: bool,
+}
+
+impl ApiEndpoint {
+    /// Does this operation take a single path parameter (the BOLA shape)?
+    fn id_param(&self) -> Option<&str> {
+        let start = self.path.find('{')?;
+        let end = self.path[start..].find('}')? + start;
+        Some(&self.path[start + 1..end])
+    }
+}
+
+/// A caller identity for authorization testing: a label and the credential
+/// header value to send (e.g. `("alice", "Bearer eyJ…")`).
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub label: String,
+    pub auth_header: String,
+    pub auth_value: String,
+    /// Object ids known to belong to this identity. Used as the *victim* ids
+    /// when testing another identity for BOLA.
+    pub owned_ids: Vec<String>,
+}
+
+/// Parse the `paths` of an OpenAPI v3 document. Tolerant: unknown shapes are
+/// skipped, never panicked on. An operation is `secured` if it declares a
+/// non-empty `security`, or declares none and the document sets a non-empty
+/// top-level `security`.
+pub fn parse_openapi(doc: &Value) -> Vec<ApiEndpoint> {
+    let doc_secured = doc
+        .get("security")
+        .and_then(|s| s.as_array())
+        .is_some_and(|a| a.iter().any(|r| r.as_object().is_some_and(|o| !o.is_empty())));
+
+    let mut out = Vec::new();
+    let Some(paths) = doc.get("paths").and_then(|p| p.as_object()) else {
+        return out;
+    };
+    for (path, item) in paths {
+        let Some(ops) = item.as_object() else { continue };
+        for (method, op) in ops {
+            let m = method.to_ascii_uppercase();
+            if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&m.as_str()) {
+                continue;
+            }
+            let op_secured = match op.get("security").and_then(|s| s.as_array()) {
+                // An explicit empty `security: []` means the operation opts out
+                // of auth even if the document requires it.
+                Some(a) if a.is_empty() => false,
+                Some(a) => a.iter().any(|r| r.as_object().is_some_and(|o| !o.is_empty())),
+                None => doc_secured,
+            };
+            out.push(ApiEndpoint {
+                method: m,
+                path: path.clone(),
+                secured: op_secured,
+            });
+        }
+    }
+    out.sort_by(|a, b| (a.path.as_str(), a.method.as_str()).cmp(&(b.path.as_str(), b.method.as_str())));
+    out
+}
+
+fn fp(check: &str, base: &str, key: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"api|");
+    h.update(check.as_bytes());
+    h.update(b"|");
+    h.update(crate::host_of(base).as_bytes());
+    h.update(b"|");
+    h.update(key.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn is_2xx(s: u16) -> bool {
+    (200..300).contains(&s)
+}
+
+fn join(base: &str, path: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+}
+
+fn req_no_auth(url: &str) -> ProbeRequest {
+    ProbeRequest {
+        method: "GET".into(),
+        url: url.into(),
+        headers: Vec::new(),
+        body: None,
+        follow_redirects: false,
+    }
+}
+
+fn req_as(ident: &Identity, url: &str) -> ProbeRequest {
+    ProbeRequest {
+        method: "GET".into(),
+        url: url.into(),
+        headers: vec![(ident.auth_header.clone(), ident.auth_value.clone())],
+        body: None,
+        follow_redirects: false,
+    }
+}
+
+fn evidence(method: &str, url: &str, resp: &ProbeResponse, note: &str) -> String {
+    let head: String = resp.body.chars().take(400).collect();
+    format!("Request:\n{method} {url}\n\nResponse status: {}\n\n{note}\n\nResponse (head):\n{head}", resp.status)
+}
+
+/// Run the API pentest. Only GET operations are probed (read-only against a live
+/// target). `identities` may be empty — then only broken-auth and rate-limit
+/// checks run; BOLA needs at least two identities with declared `owned_ids`.
+pub async fn run_api_pentest<P: ActiveProbe>(
+    probe: &P,
+    base_url: &str,
+    doc: &Value,
+    identities: &[Identity],
+    progress: &dyn DastProgress,
+) -> Result<Vec<Finding>, DastError> {
+    let endpoints = parse_openapi(doc);
+    progress.step(&format!(
+        "api: {} operations from the spec",
+        endpoints.len()
+    ));
+    let mut out = Vec::new();
+
+    for ep in endpoints.iter().filter(|e| e.method == "GET") {
+        // Concrete id for a templated path: a victim identity's owned id if we
+        // have one, else a neutral sample so the path is at least reachable.
+        let sample_id = identities
+            .iter()
+            .flat_map(|i| i.owned_ids.iter())
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "1".to_string());
+        let concrete = ep.path.replacen(
+            &format!("{{{}}}", ep.id_param().unwrap_or("")),
+            &sample_id,
+            1,
+        );
+        let url = join(base_url, &concrete);
+
+        // 1) Broken authentication: a secured operation answering with no token.
+        if ep.secured {
+            let req = req_no_auth(&url);
+            let resp = probe.send(&req).await?;
+            if is_2xx(resp.status) {
+                out.push(
+                    Finding::new(
+                        fp("broken-auth", base_url, &format!("{} {}", ep.method, ep.path)),
+                        format!("broken-auth: {} {} served without credentials", ep.method, ep.path),
+                        "api-authz",
+                        PoE::Reproduced,
+                        Severity::High,
+                    )
+                    .with_detail(evidence(
+                        &ep.method,
+                        &url,
+                        &resp,
+                        "The spec marks this operation as requiring authentication, yet it \
+                         returned success to a request carrying no credentials.",
+                    )),
+                );
+            }
+        }
+
+        // 2) BOLA / IDOR: identity A reading an object owned by identity B.
+        if ep.id_param().is_some() && identities.len() >= 2
+            && let Some(f) = bola_probe(probe, base_url, ep, identities).await? {
+                out.push(f);
+            }
+    }
+
+    // 3) Missing rate limiting: probe the first secured GET as the first
+    //    identity, several times; no 429 across a burst is a weak signal, so it
+    //    is capped low.
+    if let (Some(ep), Some(id)) = (
+        endpoints.iter().find(|e| e.method == "GET"),
+        identities.first(),
+    ) {
+        let url = join(base_url, &ep.path.replacen(&format!("{{{}}}", ep.id_param().unwrap_or("")), "1", 1));
+        if let Some(f) = rate_limit_probe(probe, base_url, &url, id).await? {
+            out.push(f);
+        }
+    }
+
+    Ok(out)
+}
+
+async fn bola_probe<P: ActiveProbe>(
+    probe: &P,
+    base_url: &str,
+    ep: &ApiEndpoint,
+    identities: &[Identity],
+) -> Result<Option<Finding>, DastError> {
+    // For each ordered pair (attacker, victim), try the attacker's token against
+    // one of the victim's declared object ids. A 2xx is a real cross-identity
+    // read — no guessing, because the id provably belongs to the victim.
+    for attacker in identities {
+        for victim in identities {
+            if attacker.label == victim.label {
+                continue;
+            }
+            for vid in &victim.owned_ids {
+                let path = ep.path.replacen(
+                    &format!("{{{}}}", ep.id_param().unwrap_or("")),
+                    vid,
+                    1,
+                );
+                let url = join(base_url, &path);
+                let resp = probe.send(&req_as(attacker, &url)).await?;
+                if is_2xx(resp.status) {
+                    return Ok(Some(
+                        Finding::new(
+                            fp("bola", base_url, &format!("{} {}", ep.method, ep.path)),
+                            format!(
+                                "bola: {} read {}'s object via {}",
+                                attacker.label, victim.label, ep.path
+                            ),
+                            "api-authz",
+                            PoE::Proven,
+                            Severity::Critical,
+                        )
+                        .with_detail(evidence(
+                            &ep.method,
+                            &url,
+                            &resp,
+                            &format!(
+                                "Identity '{}' successfully read object id '{}', which belongs \
+                                 to identity '{}'. The endpoint does not enforce object-level \
+                                 ownership (BOLA / IDOR).",
+                                attacker.label, vid, victim.label
+                            ),
+                        )),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn rate_limit_probe<P: ActiveProbe>(
+    probe: &P,
+    base_url: &str,
+    url: &str,
+    id: &Identity,
+) -> Result<Option<Finding>, DastError> {
+    const BURST: usize = 8;
+    let mut throttled = false;
+    let mut ok = 0;
+    for _ in 0..BURST {
+        let resp = probe.send(&req_as(id, url)).await?;
+        if resp.status == 429 {
+            throttled = true;
+            break;
+        }
+        if is_2xx(resp.status) {
+            ok += 1;
+        }
+    }
+    if !throttled && ok == BURST {
+        return Ok(Some(
+            Finding::new(
+                fp("no-rate-limit", base_url, url),
+                "missing-rate-limit: no throttling across a request burst",
+                "api-authz",
+                PoE::Observed,
+                Severity::Low,
+            )
+            .with_detail(format!(
+                "{BURST} rapid requests to {url} all succeeded with no 429 response, so the \
+                 endpoint appears to apply no rate limiting — a brute-force and scraping risk."
+            )),
+        ));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoProgress;
+
+    fn spec() -> Value {
+        serde_json::json!({
+            "openapi": "3.0.0",
+            "security": [{ "bearerAuth": [] }],
+            "paths": {
+                "/public/health": { "get": { "security": [] } },
+                "/users/{id}": { "get": {} },
+                "/orders": { "get": {} }
+            }
+        })
+    }
+
+    #[test]
+    fn parse_marks_security_from_operation_and_document() {
+        let eps = parse_openapi(&spec());
+        let health = eps.iter().find(|e| e.path == "/public/health").unwrap();
+        let users = eps.iter().find(|e| e.path == "/users/{id}").unwrap();
+        assert!(!health.secured, "explicit empty security opts out");
+        assert!(users.secured, "inherits document-level security");
+        assert_eq!(users.id_param(), Some("id"));
+    }
+
+    struct Mock(Vec<(&'static str, &'static str, u16)>); // (url-needle, auth-value-needle, status)
+    impl ActiveProbe for Mock {
+        async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError> {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            for (u, a, s) in &self.0 {
+                if req.url.contains(u) && auth.contains(*a) {
+                    return Ok(ProbeResponse { status: *s, headers: vec![], body: "{}".into() });
+                }
+            }
+            Ok(ProbeResponse { status: 401, headers: vec![], body: String::new() })
+        }
+    }
+
+    #[tokio::test]
+    async fn secured_op_answering_without_token_is_broken_auth() {
+        // /users/{id} secured, but returns 200 with no auth.
+        let m = Mock(vec![("/users/", "", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &[], &NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().any(|x| x.title.contains("without credentials")));
+    }
+
+    #[tokio::test]
+    async fn bola_reported_only_on_real_cross_identity_read() {
+        // alice's token reads bob's object id "b-7" with a 200.
+        let idents = vec![
+            Identity { label: "alice".into(), auth_header: "Authorization".into(), auth_value: "Bearer alice".into(), owned_ids: vec!["a-1".into()] },
+            Identity { label: "bob".into(), auth_header: "Authorization".into(), auth_value: "Bearer bob".into(), owned_ids: vec!["b-7".into()] },
+        ];
+        // With a token present, /users/b-7 returns 200; broken-auth (no token) stays 401.
+        let m = Mock(vec![("/users/b-7", "Bearer", 200), ("/users/a-1", "Bearer", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)
+            .await
+            .unwrap();
+        let bola = f.iter().find(|x| x.title.starts_with("bola:")).expect("a BOLA finding");
+        assert_eq!(bola.poe, PoE::Proven);
+        assert_eq!(bola.severity, Severity::Critical);
+    }
+
+    #[tokio::test]
+    async fn no_bola_without_two_identities() {
+        let idents = vec![Identity {
+            label: "solo".into(),
+            auth_header: "Authorization".into(),
+            auth_value: "Bearer s".into(),
+            owned_ids: vec!["x".into()],
+        }];
+        let m = Mock(vec![("/users/", "Bearer", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().all(|x| !x.title.starts_with("bola:")));
+    }
+}

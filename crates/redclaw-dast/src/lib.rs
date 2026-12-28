@@ -21,6 +21,9 @@ use redclaw_core::model::Finding;
 use redclaw_core::{PoE, Severity};
 use sha2::{Digest, Sha256};
 
+pub mod active;
+pub mod api;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, thiserror::Error)]
@@ -102,7 +105,7 @@ fn fp(check: &str, url: &str) -> String {
     hex::encode(h.finalize())
 }
 
-fn host_of(url: &str) -> String {
+pub(crate) fn host_of(url: &str) -> String {
     let no_scheme = url.split("://").nth(1).unwrap_or(url);
     no_scheme
         .split('/')

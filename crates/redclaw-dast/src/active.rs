@@ -1,0 +1,508 @@
+//! Active web injection probing.
+//!
+//! Like the rest of this crate, **the engine opens no socket**: the CLI injects
+//! an [`ActiveProbe`] (reqwest, behind its `http-target` feature) and this module
+//! decides *what* to send and *whether a response proves a weakness*. The payload
+//! planners and the response analyzers are pure, so the whole decision surface is
+//! unit-testable without a network.
+//!
+//! Detection is deliberately conservative — RedClaw's value is a low
+//! false-positive rate, so a probe becomes a finding only on a signal that a
+//! benign baseline request did **not** produce (a database error that appears
+//! only under the injected quote, the exact unescaped reflection of a unique
+//! marker, the real contents of `/etc/passwd`, a redirect to our own sentinel
+//! host). Each finding carries the request/response transcript as evidence.
+//!
+//! PoE ladder: a reproduced signal (SQL error, reflected marker, open redirect)
+//! is [`PoE::Reproduced`]; a probe that returns the actual target of the attack
+//! (a system file via traversal) is [`PoE::Proven`].
+#![allow(clippy::result_large_err)]
+
+use crate::{DastError, DastProgress};
+use redclaw_core::model::Finding;
+use redclaw_core::{PoE, Severity};
+use sha2::{Digest, Sha256};
+
+/// One active request the CLI is asked to send. Read-only methods only; this
+/// module never plans a state-changing request against a live target.
+#[derive(Clone, Debug)]
+pub struct ProbeRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    /// Whether the client should follow 3xx redirects. Open-redirect detection
+    /// needs the raw `Location`, so those probes set this `false`.
+    pub follow_redirects: bool,
+}
+
+impl ProbeRequest {
+    fn get(url: impl Into<String>) -> Self {
+        ProbeRequest {
+            method: "GET".into(),
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            follow_redirects: true,
+        }
+    }
+}
+
+/// What the injected client saw. `body` is already truncated by the CLI to a
+/// sane cap; the analyzers only look at the head of it.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl ProbeResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        let n = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == n)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// An active request sender. The CLI provides the implementation (reqwest);
+/// the engine core carries no HTTP stack.
+pub trait ActiveProbe {
+    #[allow(async_fn_in_trait)]
+    async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError>;
+}
+
+fn fp(check: &str, url: &str, param: &str) -> String {
+    let host = crate::host_of(url);
+    let mut h = Sha256::new();
+    h.update(b"dast-active|");
+    h.update(check.as_bytes());
+    h.update(b"|");
+    h.update(host.as_bytes());
+    h.update(b"|");
+    h.update(param.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// A unique, inert marker that is cheap to spot reflected and will not occur by
+/// chance. Letters only so no HTML/URL encoding masks a genuine reflection.
+const XSS_MARKER: &str = "rcx9z1injq";
+
+/// Database error signatures. Kept specific to real engine messages so an
+/// ordinary page that merely contains the word "error" is not flagged.
+const SQL_ERRORS: &[&str] = &[
+    "you have an error in your sql syntax",
+    "warning: mysql",
+    "mysqli_",
+    "unclosed quotation mark after the character string",
+    "quoted string not properly terminated",
+    "pg_query():",
+    "psql: error",
+    "syntax error at or near",
+    "sqlite3::",
+    "sqlite_error",
+    "ora-00933",
+    "ora-01756",
+    "odbc sql server driver",
+    "sqlstate[",
+];
+
+/// `/etc/passwd` and Windows boot-file signatures — a positive means the file's
+/// real contents came back, so this is proven, not merely reproduced.
+fn leaked_system_file(body: &str) -> Option<&'static str> {
+    let b = body;
+    // root:x:0:0:... — the hallmark first line of a unix passwd file.
+    if b.lines().any(|l| {
+        let mut parts = l.split(':');
+        parts.next().is_some_and(|u| !u.is_empty() && !u.contains(' '))
+            && l.matches(':').count() >= 6
+            && l.contains(":0:0:")
+    }) {
+        return Some("/etc/passwd");
+    }
+    if b.to_ascii_lowercase().contains("[boot loader]")
+        || b.to_ascii_lowercase().contains("; for 16-bit app support")
+    {
+        return Some("win.ini");
+    }
+    None
+}
+
+fn contains_sql_error(body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    SQL_ERRORS.iter().any(|sig| b.contains(sig))
+}
+
+/// Split a URL into (prefix-before-query, query pairs). Returns an empty vec
+/// when there is no query string.
+fn query_params(url: &str) -> (String, Vec<(String, String)>) {
+    match url.split_once('?') {
+        None => (url.to_string(), Vec::new()),
+        Some((base, q)) => {
+            let pairs = q
+                .split('&')
+                .filter(|s| !s.is_empty())
+                .map(|kv| match kv.split_once('=') {
+                    Some((k, v)) => (k.to_string(), v.to_string()),
+                    None => (kv.to_string(), String::new()),
+                })
+                .collect();
+            (format!("{base}?"), pairs)
+        }
+    }
+}
+
+/// Rebuild a query URL with one parameter's value replaced.
+fn with_param(base_q: &str, pairs: &[(String, String)], idx: usize, value: &str) -> String {
+    let q = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (k, v))| {
+            let val = if i == idx { value } else { v.as_str() };
+            format!("{k}={val}")
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{base_q}{q}")
+}
+
+/// Names that commonly carry a redirect target, so we only try open-redirect
+/// payloads where it is plausible — keeps the probe count (and noise) down.
+fn is_redirect_param(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["redirect", "redir", "url", "next", "return", "returnto", "dest", "destination", "continue", "goto"]
+        .iter()
+        .any(|p| n.contains(p))
+}
+
+const REDIRECT_SENTINEL_HOST: &str = "redclaw-oob.invalid";
+
+fn evidence(req: &ProbeRequest, resp: &ProbeResponse, note: &str) -> String {
+    let body_head: String = resp.body.chars().take(400).collect();
+    format!(
+        "Request:\n{} {}\n\nResponse status: {}\n\n{note}\n\nResponse (head):\n{}",
+        req.method, req.url, resp.status, body_head
+    )
+}
+
+/// Probe one target's query parameters for reflected XSS, error-based SQL
+/// injection, path traversal and open redirect. Sends a benign baseline per
+/// parameter first so a signal is only reported when the injection, not the
+/// page itself, produced it.
+pub async fn run_active_injection<P: ActiveProbe>(
+    probe: &P,
+    targets: &[String],
+    progress: &dyn DastProgress,
+) -> Result<Vec<Finding>, DastError> {
+    let mut out = Vec::new();
+    for url in targets {
+        let (base_q, pairs) = query_params(url);
+        // Path traversal does not need a query parameter — it rides the path —
+        // so try it once per target regardless.
+        progress.step(&format!("dast: active probes for {url}"));
+        if let Some(f) = traversal_probe(probe, url).await? {
+            out.push(f);
+        }
+        for (idx, (name, _)) in pairs.iter().enumerate() {
+            // One baseline the injected responses are compared against.
+            let baseline = probe
+                .send(&ProbeRequest::get(with_param(&base_q, &pairs, idx, "rcbaseline1")))
+                .await?;
+
+            if let Some(f) =
+                sql_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await?
+            {
+                out.push(f);
+            }
+            if let Some(f) = xss_probe(probe, url, &base_q, &pairs, idx, name).await? {
+                out.push(f);
+            }
+            if is_redirect_param(name)
+                && let Some(f) = redirect_probe(probe, url, &base_q, &pairs, idx, name).await? {
+                    out.push(f);
+                }
+        }
+    }
+    Ok(out)
+}
+
+async fn sql_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+    base_q: &str,
+    pairs: &[(String, String)],
+    idx: usize,
+    name: &str,
+    baseline: &ProbeResponse,
+) -> Result<Option<Finding>, DastError> {
+    // A lone single quote is the classic error trigger; compare against the
+    // baseline so a page that always prints a SQL error is not credited.
+    let req = ProbeRequest::get(with_param(base_q, pairs, idx, "rcbaseline1%27"));
+    let resp = probe.send(&req).await?;
+    if contains_sql_error(&resp.body) && !contains_sql_error(&baseline.body) {
+        return Ok(Some(
+            Finding::new(
+                fp("sqli", url, name),
+                format!("sql-string-build: SQL error provoked via `{name}`"),
+                "web-injection",
+                PoE::Reproduced,
+                Severity::High,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                "A single quote in this parameter produced a database error that the \
+                 baseline request did not. The parameter reaches a SQL statement \
+                 unparameterised.",
+            )),
+        ));
+    }
+    Ok(None)
+}
+
+async fn xss_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+    base_q: &str,
+    pairs: &[(String, String)],
+    idx: usize,
+    name: &str,
+) -> Result<Option<Finding>, DastError> {
+    // A tag-shaped marker: only a hit if the raw `<marker>` comes back, meaning
+    // the value lands in HTML without encoding.
+    let payload = format!("%3C{XSS_MARKER}%3E");
+    let req = ProbeRequest::get(with_param(base_q, pairs, idx, &payload));
+    let resp = probe.send(&req).await?;
+    let ct = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+    let raw = format!("<{XSS_MARKER}>");
+    if ct.contains("html") && resp.body.contains(&raw) {
+        return Ok(Some(
+            Finding::new(
+                fp("xss-reflected", url, name),
+                format!("reflected-xss: unescaped reflection via `{name}`"),
+                "web-injection",
+                PoE::Reproduced,
+                Severity::High,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                "The injected marker was reflected into the HTML response without \
+                 encoding, so an attacker-controlled value can inject markup/script.",
+            )),
+        ));
+    }
+    Ok(None)
+}
+
+async fn traversal_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+) -> Result<Option<Finding>, DastError> {
+    // Append a traversal to the path. Harmless read of a well-known file; a hit
+    // is the file's real contents, so it is proven.
+    let (base, _) = query_params(url);
+    let base = base.trim_end_matches('?').trim_end_matches('/');
+    let payload = "/../../../../../../etc/passwd";
+    let target = format!("{base}{payload}");
+    let req = ProbeRequest::get(&target);
+    let resp = probe.send(&req).await?;
+    if resp.status < 400
+        && let Some(file) = leaked_system_file(&resp.body) {
+            return Ok(Some(
+                Finding::new(
+                    fp("path-traversal", url, "path"),
+                    format!("dangerous-sink: path traversal leaked {file}"),
+                    "web-injection",
+                    PoE::Proven,
+                    Severity::Critical,
+                )
+                .with_detail(evidence(
+                    &req,
+                    &resp,
+                    &format!(
+                        "A traversal sequence in the path returned the real contents \
+                         of {file}, proving arbitrary file read."
+                    ),
+                )),
+            ));
+        }
+    Ok(None)
+}
+
+async fn redirect_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+    base_q: &str,
+    pairs: &[(String, String)],
+    idx: usize,
+    name: &str,
+) -> Result<Option<Finding>, DastError> {
+    let payload = format!("https://{REDIRECT_SENTINEL_HOST}/");
+    let mut req = ProbeRequest::get(with_param(
+        base_q,
+        pairs,
+        idx,
+        &payload.replace(':', "%3A").replace('/', "%2F"),
+    ));
+    req.follow_redirects = false;
+    let resp = probe.send(&req).await?;
+    if (300..400).contains(&resp.status) {
+        let loc = resp.header("location").unwrap_or("");
+        if loc.contains(REDIRECT_SENTINEL_HOST) {
+            return Ok(Some(
+                Finding::new(
+                    fp("open-redirect", url, name),
+                    format!("open-redirect: `{name}` redirects off-site"),
+                    "web-injection",
+                    PoE::Reproduced,
+                    Severity::Medium,
+                )
+                .with_detail(evidence(
+                    &req,
+                    &resp,
+                    "The parameter controlled the Location of a redirect to an \
+                     attacker-chosen host, enabling phishing and token theft via \
+                     redirect.",
+                )),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A scripted probe: returns a canned response per URL substring match.
+    struct Mock {
+        rules: Vec<(&'static str, ProbeResponse)>,
+        seen: RefCell<Vec<String>>,
+    }
+    impl Mock {
+        fn new(rules: Vec<(&'static str, ProbeResponse)>) -> Self {
+            Mock { rules, seen: RefCell::new(Vec::new()) }
+        }
+    }
+    impl ActiveProbe for Mock {
+        async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError> {
+            self.seen.borrow_mut().push(req.url.clone());
+            for (needle, resp) in &self.rules {
+                if req.url.contains(needle) {
+                    return Ok(resp.clone());
+                }
+            }
+            Ok(ProbeResponse { status: 200, headers: vec![], body: "ok".into() })
+        }
+    }
+    fn html(body: &str) -> ProbeResponse {
+        ProbeResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            body: body.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_error_only_when_quote_provokes_it() {
+        let m = Mock::new(vec![(
+            "%27",
+            ProbeResponse {
+                status: 500,
+                headers: vec![],
+                body: "You have an error in your SQL syntax; near ''".into(),
+            },
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/item?id=1".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].category, "web-injection");
+        assert_eq!(f[0].poe, PoE::Reproduced);
+        assert!(f[0].title.contains("SQL error"));
+    }
+
+    #[tokio::test]
+    async fn sql_error_in_baseline_is_not_a_finding() {
+        // Both baseline and injected carry the error → the page, not the quote.
+        let m = Mock::new(vec![(
+            "id=",
+            ProbeResponse { status: 200, headers: vec![], body: "mysqli_ error always".into() },
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/item?id=1".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().all(|x| !x.title.contains("SQL")));
+    }
+
+    #[tokio::test]
+    async fn reflected_marker_in_html_is_xss() {
+        let m = Mock::new(vec![(
+            "%3Crcx9z1injq%3E",
+            html("<div>hello <rcx9z1injq></div>"),
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/s?q=x".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().any(|x| x.title.contains("unescaped reflection")));
+    }
+
+    #[tokio::test]
+    async fn encoded_reflection_is_not_xss() {
+        // The app echoed the marker HTML-encoded → safe, no finding.
+        let m = Mock::new(vec![(
+            "%3Crcx9z1injq%3E",
+            html("<div>&lt;rcx9z1injq&gt;</div>"),
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/s?q=x".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().all(|x| !x.title.contains("reflection")));
+    }
+
+    #[tokio::test]
+    async fn traversal_leaking_passwd_is_proven_critical() {
+        let m = Mock::new(vec![(
+            "etc/passwd",
+            ProbeResponse {
+                status: 200,
+                headers: vec![],
+                body: "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1::/usr/sbin:/usr/sbin/nologin\n".into(),
+            },
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/download?f=a".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        let t = f.iter().find(|x| x.title.contains("path traversal")).expect("traversal finding");
+        assert_eq!(t.poe, PoE::Proven);
+        assert_eq!(t.severity, Severity::Critical);
+    }
+
+    #[tokio::test]
+    async fn open_redirect_only_on_redirect_named_param() {
+        let m = Mock::new(vec![(
+            REDIRECT_SENTINEL_HOST,
+            ProbeResponse {
+                status: 302,
+                headers: vec![("location".into(), format!("https://{REDIRECT_SENTINEL_HOST}/"))],
+                body: String::new(),
+            },
+        )]);
+        // `next` is a redirect-ish name → probed; `id` would not be.
+        let f = run_active_injection(&m, &["https://t.example/login?next=/home".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().any(|x| x.title.contains("redirects off-site")));
+    }
+
+    #[test]
+    fn passwd_signature_needs_the_real_shape() {
+        assert!(leaked_system_file("root:x:0:0:root:/root:/bin/bash").is_some());
+        assert!(leaked_system_file("the root:0:0 of all problems").is_none());
+        assert!(leaked_system_file("just a normal page").is_none());
+    }
+}
