@@ -139,3 +139,9 @@ obligation if you expose it as a network service).
 [AGPL-3.0-only](LICENSE). Contributions require the [CLA](CLA.md). If you run a
 modified RedClaw as a network service, AGPL §13 requires you to offer the
 Corresponding Source to its users.
+
+---
+
+**Don't want to run it yourself?** The hosted RedClaw beta runs engagements
+against agents you already manage in 1Claw, with the findings kept beside their
+policies — **[1claw.co/redclaw →](https://1claw.co/redclaw)**
