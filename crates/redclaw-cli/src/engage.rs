@@ -746,12 +746,11 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
                 &self,
                 req: &redclaw_dast::active::ProbeRequest,
             ) -> Result<redclaw_dast::active::ProbeResponse, redclaw_dast::DastError> {
-                let err = |e: Box<dyn std::error::Error + Send + Sync>| {
-                    redclaw_dast::DastError::Probe {
+                let err =
+                    |e: Box<dyn std::error::Error + Send + Sync>| redclaw_dast::DastError::Probe {
                         url: req.url.clone(),
                         source: e,
-                    }
-                };
+                    };
                 let method = reqwest::Method::from_bytes(req.method.as_bytes())
                     .map_err(|e| err(Box::new(e)))?;
                 let mut rb = self.client.request(method, &req.url);
@@ -770,7 +769,13 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
                     .collect();
                 // Bound the body we read: enough for a signature/reflection,
                 // not a whole site.
-                let body: String = resp.text().await.unwrap_or_default().chars().take(20_000).collect();
+                let body: String = resp
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(20_000)
+                    .collect();
                 Ok(redclaw_dast::active::ProbeResponse {
                     status,
                     headers,
@@ -823,6 +828,24 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
                 Some(format!("findings: {}", apif.len())),
             ));
             findings.append(&mut apif);
+        }
+        if let Some(idp) = &dp.identity {
+            let plan = redclaw_dast::identity::IdentityPlan {
+                discovery_url: idp.discovery_url.clone(),
+                sample_token: idp.sample_token.clone(),
+                protected_url: idp.protected_url.clone(),
+                auth_header: idp.auth_header.clone(),
+                active: idp.active,
+            };
+            let mut idf =
+                redclaw_dast::identity::run_identity_pentest(&aprobe, &plan, &Prog(progress))
+                    .await
+                    .context("running the identity pentest")?;
+            progress.emit(&step(
+                "dast: identity pentest complete".into(),
+                Some(format!("findings: {}", idf.len())),
+            ));
+            findings.append(&mut idf);
         }
     }
     Ok(findings)
@@ -1073,6 +1096,27 @@ pub struct DastPlan {
     /// Optional OpenAPI-driven API pentest (broken auth, BOLA/IDOR, rate limit).
     #[serde(default)]
     pub api: Option<ApiPlan>,
+    /// Optional identity pentest (OIDC/OAuth metadata, JWT, alg=none bypass).
+    #[serde(default)]
+    pub identity: Option<IdentityPlanInput>,
+}
+
+/// Identity-pentest plan from the engagement scope. All fields optional so an
+/// engagement can inspect provider metadata, a token, or run the active
+/// alg=none bypass. The sample token is injected at run time (never in scope).
+#[derive(Debug, Deserialize, Clone)]
+#[cfg_attr(not(feature = "http-target"), allow(dead_code))]
+pub struct IdentityPlanInput {
+    #[serde(default)]
+    pub discovery_url: Option<String>,
+    #[serde(default)]
+    pub sample_token: Option<String>,
+    #[serde(default)]
+    pub protected_url: Option<String>,
+    #[serde(default = "default_auth_header")]
+    pub auth_header: String,
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// OpenAPI-driven API pentest plan. The spec is carried inline so the engine
@@ -1609,28 +1653,60 @@ mod active_integration {
                     .unwrap_or("/")
                     .to_string();
                 let t = target.to_ascii_lowercase();
+                let has_auth = head.to_ascii_lowercase().contains("\nauthorization:");
 
-                let (status, ctype, extra, body): (&str, &str, &str, String) =
-                    if t.contains("/etc/passwd") {
-                        // Traversal leaks a real system file → proven.
-                        ("200 OK", "text/plain", "", "root:x:0:0:root:/root:/bin/bash\n".into())
-                    } else if t.contains("%27") {
-                        // A quote provokes a database error → reproduced SQLi.
-                        ("500 Internal Server Error", "text/plain", "",
-                         "You have an error in your SQL syntax; check the manual".into())
-                    } else if t.contains("rcx9z1injq") {
-                        // The XSS marker is reflected unescaped into HTML.
-                        ("200 OK", "text/html", "", "<div>hi <rcx9z1injq></div>".into())
-                    } else if t.contains("redclaw-oob.invalid") {
-                        // The redirect target is attacker-controlled → open redirect.
-                        ("302 Found", "text/plain",
-                         "Location: https://redclaw-oob.invalid/\r\n", String::new())
-                    } else if t.starts_with("/users/") {
-                        // A "secured" API object served with no credentials.
-                        ("200 OK", "application/json", "", "{\"id\":\"1\"}".into())
+                let (status, ctype, extra, body): (&str, &str, &str, String) = if t
+                    .contains("/.well-known/openid-configuration")
+                {
+                    // Weak provider metadata: cleartext issuer, implicit grant,
+                    // no PKCE, a `none` auth method, no JWKS.
+                    ("200 OK", "application/json", "", r#"{"issuer":"http://idp.local","authorization_endpoint":"https://idp.local/authorize","token_endpoint":"https://idp.local/token","response_types_supported":["code","token"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["none"]}"#.into())
+                } else if t.starts_with("/me") {
+                    // Protected: rejects the credential-less baseline, but
+                    // accepts ANY bearer token (never verifies the signature).
+                    if has_auth {
+                        ("200 OK", "application/json", "", "{\"me\":\"ok\"}".into())
                     } else {
-                        ("200 OK", "text/plain", "", "ok".into())
-                    };
+                        ("401 Unauthorized", "text/plain", "", "unauthorized".into())
+                    }
+                } else if t.contains("/etc/passwd") {
+                    // Traversal leaks a real system file → proven.
+                    (
+                        "200 OK",
+                        "text/plain",
+                        "",
+                        "root:x:0:0:root:/root:/bin/bash\n".into(),
+                    )
+                } else if t.contains("%27") {
+                    // A quote provokes a database error → reproduced SQLi.
+                    (
+                        "500 Internal Server Error",
+                        "text/plain",
+                        "",
+                        "You have an error in your SQL syntax; check the manual".into(),
+                    )
+                } else if t.contains("rcx9z1injq") {
+                    // The XSS marker is reflected unescaped into HTML.
+                    (
+                        "200 OK",
+                        "text/html",
+                        "",
+                        "<div>hi <rcx9z1injq></div>".into(),
+                    )
+                } else if t.contains("redclaw-oob.invalid") {
+                    // The redirect target is attacker-controlled → open redirect.
+                    (
+                        "302 Found",
+                        "text/plain",
+                        "Location: https://redclaw-oob.invalid/\r\n",
+                        String::new(),
+                    )
+                } else if t.starts_with("/users/") {
+                    // A "secured" API object served with no credentials.
+                    ("200 OK", "application/json", "", "{\"id\":\"1\"}".into())
+                } else {
+                    ("200 OK", "text/plain", "", "ok".into())
+                };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
                     body.len()
@@ -1647,11 +1723,13 @@ mod active_integration {
     }
     impl ActiveProbe for ReqwestProbe {
         async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, redclaw_dast::DastError> {
-            let err = |e: Box<dyn std::error::Error + Send + Sync>| redclaw_dast::DastError::Probe {
-                url: req.url.clone(),
-                source: e,
-            };
-            let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| err(Box::new(e)))?;
+            let err =
+                |e: Box<dyn std::error::Error + Send + Sync>| redclaw_dast::DastError::Probe {
+                    url: req.url.clone(),
+                    source: e,
+                };
+            let method =
+                reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| err(Box::new(e)))?;
             let mut rb = self.client.request(method, &req.url);
             for (k, v) in &req.headers {
                 rb = rb.header(k, v);
@@ -1667,7 +1745,11 @@ mod active_integration {
                 .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
             let body = resp.text().await.unwrap_or_default();
-            Ok(ProbeResponse { status, headers, body })
+            Ok(ProbeResponse {
+                status,
+                headers,
+                body,
+            })
         }
     }
 
@@ -1684,16 +1766,28 @@ mod active_integration {
     async fn active_injection_fires_over_a_real_socket() {
         let port = start_vulnerable_server();
         let target = format!("http://127.0.0.1:{port}/item?id=1&next=/home");
-        let findings =
-            redclaw_dast::active::run_active_injection(&probe(), &[target], &redclaw_dast::NoProgress)
-                .await
-                .expect("active injection ran");
+        let findings = redclaw_dast::active::run_active_injection(
+            &probe(),
+            &[target],
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("active injection ran");
         let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
         let has = |needle: &str| titles.iter().any(|t| t.contains(needle));
         assert!(has("SQL error"), "expected a SQLi finding, got {titles:?}");
-        assert!(has("unescaped reflection"), "expected an XSS finding, got {titles:?}");
-        assert!(has("path traversal"), "expected a traversal finding, got {titles:?}");
-        assert!(has("redirects off-site"), "expected an open-redirect finding, got {titles:?}");
+        assert!(
+            has("unescaped reflection"),
+            "expected an XSS finding, got {titles:?}"
+        );
+        assert!(
+            has("path traversal"),
+            "expected a traversal finding, got {titles:?}"
+        );
+        assert!(
+            has("redirects off-site"),
+            "expected an open-redirect finding, got {titles:?}"
+        );
     }
 
     #[tokio::test]
@@ -1715,9 +1809,78 @@ mod active_integration {
         .await
         .expect("api pentest ran");
         assert!(
-            findings.iter().any(|f| f.title.contains("without credentials")),
+            findings
+                .iter()
+                .any(|f| f.title.contains("without credentials")),
             "expected a broken-auth finding, got {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    /// base64url (no padding), for hand-building a JWT in the test.
+    fn b64(bytes: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
+            out.push(A[((n >> 18) & 63) as usize] as char);
+            out.push(A[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(A[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(A[(n & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn identity_pentest_flags_config_and_proves_alg_none_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let base = format!("http://127.0.0.1:{port}");
+        // A real-looking RS256 token (valid structure, dummy signature) to forge from.
+        let token = format!(
+            "{}.{}.{}",
+            b64(br#"{"alg":"RS256","typ":"JWT"}"#),
+            b64(br#"{"sub":"alice","role":"user","iat":0,"exp":100}"#),
+            b64(b"signature"),
+        );
+        let plan = redclaw_dast::identity::IdentityPlan {
+            discovery_url: Some(format!("{base}/.well-known/openid-configuration")),
+            sample_token: Some(token),
+            protected_url: Some(format!("{base}/me")),
+            auth_header: "Authorization".into(),
+            active: true,
+        };
+        let findings = redclaw_dast::identity::run_identity_pentest(
+            &probe(),
+            &plan,
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("identity pentest ran");
+        let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
+        // Config inspection flagged the weak metadata...
+        assert!(
+            titles.iter().any(|t| t.contains("implicit grant")),
+            "{titles:?}"
+        );
+        assert!(
+            titles.iter().any(|t| t.contains("without PKCE")),
+            "{titles:?}"
+        );
+        // ...and the active probe PROVED the alg=none bypass over the wire.
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.title.contains("bypassed with an unsigned")),
+            "expected a proven alg=none bypass, got {titles:?}"
         );
     }
 }
