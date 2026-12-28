@@ -1098,6 +1098,7 @@ pub struct DastPlan {
     pub api: Option<ApiPlan>,
     /// Optional identity pentest (OIDC/OAuth metadata, JWT, alg=none bypass).
     #[serde(default)]
+    #[cfg_attr(not(feature = "http-target"), allow(dead_code))]
     pub identity: Option<IdentityPlanInput>,
 }
 

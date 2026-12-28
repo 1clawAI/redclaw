@@ -1,12 +1,29 @@
 # cargo-deny config. Governs the licenses/advisories of our DEPENDENCIES.
-# RedClaw itself is AGPL-3.0; that does not appear here.
+# RedClaw itself is AGPL-3.0; that does not appear here (workspace-private crates
+# are skipped via [licenses] private below).
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+# Each entry is a reviewed, justified exception — not a blanket mute. Revisit on
+# every dependency bump.
+ignore = [
+  # libsqlite3-sys bundles a C SQLite with CVE-2026-119375. sqlx 0.8.6 pins
+  # libsqlite3-sys 0.30.1 (no patched release is compatible yet), and RedClaw
+  # uses sqlx-sqlite only for the operator-side local evidence store — it never
+  # parses attacker-controlled input through SQLite. Clears when sqlx ships a
+  # bump that pulls a patched libsqlite3-sys.
+  "RUSTSEC-2026-0459",
+  # chrono is flagged "unmaintained" (informational; no fixed version exists —
+  # all versions are affected). Used only for timestamp formatting; a migration
+  # to jiff is tracked separately. Not a vulnerability.
+  "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
+# Skip RedClaw's own workspace crates (publish = false, AGPL-3.0-only) — this
+# config governs third-party dependency licenses, not our own.
+private = { ignore = true }
 # Permissive + weak-copyleft licenses acceptable in a dependency of an AGPL work.
 allow = [
   "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",

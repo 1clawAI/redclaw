@@ -116,7 +116,9 @@ fn leaked_system_file(body: &str) -> Option<&'static str> {
     // root:x:0:0:... — the hallmark first line of a unix passwd file.
     if b.lines().any(|l| {
         let mut parts = l.split(':');
-        parts.next().is_some_and(|u| !u.is_empty() && !u.contains(' '))
+        parts
+            .next()
+            .is_some_and(|u| !u.is_empty() && !u.contains(' '))
             && l.matches(':').count() >= 6
             && l.contains(":0:0:")
     }) {
@@ -172,9 +174,20 @@ fn with_param(base_q: &str, pairs: &[(String, String)], idx: usize, value: &str)
 /// payloads where it is plausible — keeps the probe count (and noise) down.
 fn is_redirect_param(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["redirect", "redir", "url", "next", "return", "returnto", "dest", "destination", "continue", "goto"]
-        .iter()
-        .any(|p| n.contains(p))
+    [
+        "redirect",
+        "redir",
+        "url",
+        "next",
+        "return",
+        "returnto",
+        "dest",
+        "destination",
+        "continue",
+        "goto",
+    ]
+    .iter()
+    .any(|p| n.contains(p))
 }
 
 const REDIRECT_SENTINEL_HOST: &str = "redclaw-oob.invalid";
@@ -208,21 +221,25 @@ pub async fn run_active_injection<P: ActiveProbe>(
         for (idx, (name, _)) in pairs.iter().enumerate() {
             // One baseline the injected responses are compared against.
             let baseline = probe
-                .send(&ProbeRequest::get(with_param(&base_q, &pairs, idx, "rcbaseline1")))
+                .send(&ProbeRequest::get(with_param(
+                    &base_q,
+                    &pairs,
+                    idx,
+                    "rcbaseline1",
+                )))
                 .await?;
 
-            if let Some(f) =
-                sql_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await?
-            {
+            if let Some(f) = sql_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await? {
                 out.push(f);
             }
             if let Some(f) = xss_probe(probe, url, &base_q, &pairs, idx, name).await? {
                 out.push(f);
             }
             if is_redirect_param(name)
-                && let Some(f) = redirect_probe(probe, url, &base_q, &pairs, idx, name).await? {
-                    out.push(f);
-                }
+                && let Some(f) = redirect_probe(probe, url, &base_q, &pairs, idx, name).await?
+            {
+                out.push(f);
+            }
         }
     }
     Ok(out)
@@ -275,7 +292,10 @@ async fn xss_probe<P: ActiveProbe>(
     let payload = format!("%3C{XSS_MARKER}%3E");
     let req = ProbeRequest::get(with_param(base_q, pairs, idx, &payload));
     let resp = probe.send(&req).await?;
-    let ct = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+    let ct = resp
+        .header("content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let raw = format!("<{XSS_MARKER}>");
     if ct.contains("html") && resp.body.contains(&raw) {
         return Ok(Some(
@@ -310,25 +330,26 @@ async fn traversal_probe<P: ActiveProbe>(
     let req = ProbeRequest::get(&target);
     let resp = probe.send(&req).await?;
     if resp.status < 400
-        && let Some(file) = leaked_system_file(&resp.body) {
-            return Ok(Some(
-                Finding::new(
-                    fp("path-traversal", url, "path"),
-                    format!("path-traversal: path traversal leaked {file}"),
-                    "web-injection",
-                    PoE::Proven,
-                    Severity::Critical,
-                )
-                .with_detail(evidence(
-                    &req,
-                    &resp,
-                    &format!(
-                        "A traversal sequence in the path returned the real contents \
+        && let Some(file) = leaked_system_file(&resp.body)
+    {
+        return Ok(Some(
+            Finding::new(
+                fp("path-traversal", url, "path"),
+                format!("path-traversal: path traversal leaked {file}"),
+                "web-injection",
+                PoE::Proven,
+                Severity::Critical,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                &format!(
+                    "A traversal sequence in the path returned the real contents \
                          of {file}, proving arbitrary file read."
-                    ),
-                )),
-            ));
-        }
+                ),
+            )),
+        ));
+    }
     Ok(None)
 }
 
@@ -385,7 +406,10 @@ mod tests {
     }
     impl Mock {
         fn new(rules: Vec<(&'static str, ProbeResponse)>) -> Self {
-            Mock { rules, seen: RefCell::new(Vec::new()) }
+            Mock {
+                rules,
+                seen: RefCell::new(Vec::new()),
+            }
         }
     }
     impl ActiveProbe for Mock {
@@ -396,7 +420,11 @@ mod tests {
                     return Ok(resp.clone());
                 }
             }
-            Ok(ProbeResponse { status: 200, headers: vec![], body: "ok".into() })
+            Ok(ProbeResponse {
+                status: 200,
+                headers: vec![],
+                body: "ok".into(),
+            })
         }
     }
     fn html(body: &str) -> ProbeResponse {
@@ -417,9 +445,13 @@ mod tests {
                 body: "You have an error in your SQL syntax; near ''".into(),
             },
         )]);
-        let f = run_active_injection(&m, &["https://t.example/item?id=1".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/item?id=1".into()],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].category, "web-injection");
         assert_eq!(f[0].poe, PoE::Reproduced);
@@ -431,11 +463,19 @@ mod tests {
         // Both baseline and injected carry the error → the page, not the quote.
         let m = Mock::new(vec![(
             "id=",
-            ProbeResponse { status: 200, headers: vec![], body: "mysqli_ error always".into() },
+            ProbeResponse {
+                status: 200,
+                headers: vec![],
+                body: "mysqli_ error always".into(),
+            },
         )]);
-        let f = run_active_injection(&m, &["https://t.example/item?id=1".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/item?id=1".into()],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         assert!(f.iter().all(|x| !x.title.contains("SQL")));
     }
 
@@ -471,13 +511,22 @@ mod tests {
             ProbeResponse {
                 status: 200,
                 headers: vec![],
-                body: "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1::/usr/sbin:/usr/sbin/nologin\n".into(),
+                body:
+                    "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1::/usr/sbin:/usr/sbin/nologin\n"
+                        .into(),
             },
         )]);
-        let f = run_active_injection(&m, &["https://t.example/download?f=a".into()], &crate::NoProgress)
-            .await
-            .unwrap();
-        let t = f.iter().find(|x| x.title.contains("path traversal")).expect("traversal finding");
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/download?f=a".into()],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
+        let t = f
+            .iter()
+            .find(|x| x.title.contains("path traversal"))
+            .expect("traversal finding");
         assert_eq!(t.poe, PoE::Proven);
         assert_eq!(t.severity, Severity::Critical);
     }
@@ -488,14 +537,21 @@ mod tests {
             REDIRECT_SENTINEL_HOST,
             ProbeResponse {
                 status: 302,
-                headers: vec![("location".into(), format!("https://{REDIRECT_SENTINEL_HOST}/"))],
+                headers: vec![(
+                    "location".into(),
+                    format!("https://{REDIRECT_SENTINEL_HOST}/"),
+                )],
                 body: String::new(),
             },
         )]);
         // `next` is a redirect-ish name → probed; `id` would not be.
-        let f = run_active_injection(&m, &["https://t.example/login?next=/home".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/login?next=/home".into()],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         assert!(f.iter().any(|x| x.title.contains("redirects off-site")));
     }
 
