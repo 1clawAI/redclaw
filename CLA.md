@@ -1,9 +1,7 @@
-# RedClaw Contributor License Agreement (draft)
+# RedClaw Contributor License Agreement
 
-> **Draft — pending counsel review.** This CLA exists so 1Claw Enterprises, Inc.
-> can offer RedClaw under AGPL-3.0 and, if it later chooses, under a separate
-> commercial license. Do not treat this draft as final legal text until counsel
-> has approved it.
+> This CLA exists so 1Claw Enterprises, Inc. can offer RedClaw under AGPL-3.0
+> and, if it later chooses, under a separate commercial license.
 
 By submitting a contribution (code, documentation, or other material) to this
 repository, You agree to the following with respect to that contribution:

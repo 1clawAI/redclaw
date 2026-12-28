@@ -12,7 +12,7 @@ and submit changes.
 - **Sign-off / CLA.** Contributions are accepted under the
   [Contributor License Agreement](CLA.md), which lets 1Claw Enterprises, Inc.
   offer RedClaw under AGPL-3.0 and, if it chooses, a separate commercial
-  license. (The CLA is a draft pending counsel review.)
+  license.
 - For anything larger than a bug fix, open an issue first so we can agree on the
   approach before you invest the time.
 

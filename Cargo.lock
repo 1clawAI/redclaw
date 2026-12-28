@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-agentred"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "hex",
  "redclaw-core",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-dast"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "hex",
  "redclaw-core",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-egress"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "redclaw-scope",
  "thiserror",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-engine"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "redclaw-core",
  "redclaw-scope",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-evidence"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "redclaw-core",
  "redclaw-store",
@@ -1584,14 +1584,14 @@ dependencies = [
 
 [[package]]
 name = "redclaw-mcp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "redclaw-net"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "hex",
  "redclaw-core",
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-oneclaw"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "redclaw-core",
  "redclaw-scope",
@@ -1615,14 +1615,14 @@ dependencies = [
 
 [[package]]
 name = "redclaw-plugin"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "redclaw-provider"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-report"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "redclaw-core",
  "regex",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-sandbox"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror",
  "tracing",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-sast"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "hex",
  "ignore",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-scope"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -1680,7 +1680,7 @@ dependencies = [
 
 [[package]]
 name = "redclaw-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "hex",
@@ -1696,14 +1696,14 @@ dependencies = [
 
 [[package]]
 name = "redclaw-tui"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "redclaw-web"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror",
 ]
