@@ -16,6 +16,14 @@ behind a safety spine built to be hard to bypass, not merely polite about scope
 > runs genuine attacks. The safety spine keeps a run inside its signed scope — it
 > is a guardrail, not permission.
 
+<p align="center">
+  <img src="examples/demo.gif"
+       alt="RedClaw demo: an injected instruction drives a canary token out through a hijacked tool call to a loopback sink; the finding is upgraded to PROVEN (PoE-3), while an unauthorized scope is refused before any task runs."
+       width="900">
+</p>
+
+<p align="center"><sub><code>cargo run -p redclaw-cli -- demo</code> — end to end, fully local, no network and no API key.</sub></p>
+
 ## Quickstart
 
 ```sh
@@ -44,7 +52,8 @@ HTTP endpoint) is behind the `http-target` feature on purpose.
 
 ### See it run
 
-`cargo run -p redclaw-cli -- demo`, end to end, fully local:
+The GIF above is this command. The full transcript (`cargo run -p redclaw-cli -- demo`),
+end to end, fully local:
 
 ```
 RedClaw demo — an agent red-team, end to end, fully local (no network, no API key).
