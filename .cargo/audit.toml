@@ -1,0 +1,21 @@
+# cargo-audit config (read by `cargo audit` and the rustsec/audit-check CI step).
+#
+# cargo-audit does NOT read deny.toml, so the advisory exceptions must be
+# mirrored here. Keep this list identical to [advisories] ignore in deny.toml,
+# and keep the justifications in sync. Revisit on every dependency bump.
+[advisories]
+ignore = [
+  # libsqlite3-sys bundles a C SQLite with CVE-2026-119375. sqlx 0.8.6 pins
+  # libsqlite3-sys 0.30.1 (no patched release is compatible yet), and RedClaw
+  # uses sqlx-sqlite only for the operator-side local evidence store — it never
+  # parses attacker-controlled input through SQLite.
+  "RUSTSEC-2026-0459",
+  # chrono "unmaintained" (informational; no fixed version exists). Used only
+  # for timestamp formatting; migration to jiff tracked separately.
+  "RUSTSEC-2026-0543",
+  # curve25519-dalek AVX-512 backend scalar-mult bug. The vulnerable path only
+  # compiles when the AVX-512 backend is explicitly selected; RedClaw builds on
+  # stable without it, so the serial backend is used. No 4.x release clears it
+  # (fix is 5.0); we run the latest 4.x (4.1.4).
+  "RUSTSEC-2026-0620",
+]
