@@ -26,6 +26,12 @@ ignore = [
   # 5.0); we track the 5.0 upgrade of ed25519-dalek separately. We already run
   # the latest 4.x (4.1.4).
   "RUSTSEC-2026-0620",
+  # rsa "Marvin Attack" timing side-channel. rsa is pulled only transitively by
+  # sqlx-mysql (via sqlx-macros-core's compile-time query support); RedClaw uses
+  # sqlite + postgres, never MySQL, so the vulnerable path (MySQL auth) is never
+  # executed. No fixed rsa release exists yet. (cargo-deny may not surface this
+  # one; listed for parity with .cargo/audit.toml.)
+  "RUSTSEC-2023-0071",
 ]
 
 [licenses]

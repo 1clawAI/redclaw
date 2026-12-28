@@ -18,4 +18,9 @@ ignore = [
   # stable without it, so the serial backend is used. No 4.x release clears it
   # (fix is 5.0); we run the latest 4.x (4.1.4).
   "RUSTSEC-2026-0620",
+  # rsa "Marvin Attack" timing side-channel. rsa is pulled only transitively by
+  # sqlx-mysql (via sqlx-macros-core's compile-time query support); RedClaw uses
+  # sqlite + postgres, never MySQL, so the vulnerable RSA path (MySQL auth) is
+  # never executed. No fixed rsa release exists yet.
+  "RUSTSEC-2023-0071",
 ]
