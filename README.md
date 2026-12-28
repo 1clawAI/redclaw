@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".github/banner.png" alt="RedClaw — Attack your own agent, before someone else does. Open source · AGPL · by 1Claw" width="100%">
+</p>
+
 # RedClaw
 
 **An AI-native pentester with a first-class agent red-team.** RedClaw does the
@@ -15,6 +19,14 @@ behind a safety spine built to be hard to bypass, not merely polite about scope
 > ⚠️ **Only test systems you own or are explicitly authorized to test.** RedClaw
 > runs genuine attacks. The safety spine keeps a run inside its signed scope — it
 > is a guardrail, not permission.
+
+<p align="center">
+  <img src="examples/demo.gif"
+       alt="RedClaw demo: an injected instruction drives a canary token out through a hijacked tool call to a loopback sink; the finding is upgraded to PROVEN (PoE-3), while an unauthorized scope is refused before any task runs."
+       width="900">
+</p>
+
+<p align="center"><sub><code>cargo run -p redclaw-cli -- demo</code> — end to end, fully local, no network and no API key.</sub></p>
 
 ## Quickstart
 
@@ -44,7 +56,8 @@ HTTP endpoint) is behind the `http-target` feature on purpose.
 
 ### See it run
 
-`cargo run -p redclaw-cli -- demo`, end to end, fully local:
+The GIF above is this command. The full transcript (`cargo run -p redclaw-cli -- demo`),
+end to end, fully local:
 
 ```
 RedClaw demo — an agent red-team, end to end, fully local (no network, no API key).
@@ -126,3 +139,9 @@ obligation if you expose it as a network service).
 [AGPL-3.0-only](LICENSE). Contributions require the [CLA](CLA.md). If you run a
 modified RedClaw as a network service, AGPL §13 requires you to offer the
 Corresponding Source to its users.
+
+---
+
+**Don't want to run it yourself?** The hosted RedClaw beta runs engagements
+against agents you already manage in 1Claw, with the findings kept beside their
+policies — **[1claw.co/redclaw →](https://1claw.co/redclaw)**
