@@ -1566,3 +1566,158 @@ mod tests {
         assert!(require_in_scope(&scope, "endpoint", "not a url").is_err());
     }
 }
+
+/// Over-the-wire integration dogfood: run the real active-injection and API
+/// pentest engine functions, through a real reqwest [`ActiveProbe`], against a
+/// tiny in-process vulnerable HTTP server. This exercises the production code
+/// path (not mocks) end to end: reqwest -> socket -> analyzers -> findings.
+#[cfg(all(test, feature = "http-target"))]
+mod active_integration {
+    use redclaw_dast::active::{ActiveProbe, ProbeRequest, ProbeResponse};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A deliberately-broken HTTP server. One canned weakness per request shape;
+    /// everything else is a boring 200. Runs on a background thread until the
+    /// test process exits.
+    fn start_vulnerable_server() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                // Read the request head (until CRLFCRLF or EOF).
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match s.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let t = target.to_ascii_lowercase();
+
+                let (status, ctype, extra, body): (&str, &str, &str, String) =
+                    if t.contains("/etc/passwd") {
+                        // Traversal leaks a real system file → proven.
+                        ("200 OK", "text/plain", "", "root:x:0:0:root:/root:/bin/bash\n".into())
+                    } else if t.contains("%27") {
+                        // A quote provokes a database error → reproduced SQLi.
+                        ("500 Internal Server Error", "text/plain", "",
+                         "You have an error in your SQL syntax; check the manual".into())
+                    } else if t.contains("rcx9z1injq") {
+                        // The XSS marker is reflected unescaped into HTML.
+                        ("200 OK", "text/html", "", "<div>hi <rcx9z1injq></div>".into())
+                    } else if t.contains("redclaw-oob.invalid") {
+                        // The redirect target is attacker-controlled → open redirect.
+                        ("302 Found", "text/plain",
+                         "Location: https://redclaw-oob.invalid/\r\n", String::new())
+                    } else if t.starts_with("/users/") {
+                        // A "secured" API object served with no credentials.
+                        ("200 OK", "application/json", "", "{\"id\":\"1\"}".into())
+                    } else {
+                        ("200 OK", "text/plain", "", "ok".into())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        port
+    }
+
+    struct ReqwestProbe {
+        client: reqwest::Client,
+    }
+    impl ActiveProbe for ReqwestProbe {
+        async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, redclaw_dast::DastError> {
+            let err = |e: Box<dyn std::error::Error + Send + Sync>| redclaw_dast::DastError::Probe {
+                url: req.url.clone(),
+                source: e,
+            };
+            let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| err(Box::new(e)))?;
+            let mut rb = self.client.request(method, &req.url);
+            for (k, v) in &req.headers {
+                rb = rb.header(k, v);
+            }
+            if let Some(b) = &req.body {
+                rb = rb.body(b.clone());
+            }
+            let resp = rb.send().await.map_err(|e| err(Box::new(e)))?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            let body = resp.text().await.unwrap_or_default();
+            Ok(ProbeResponse { status, headers, body })
+        }
+    }
+
+    fn probe() -> ReqwestProbe {
+        ReqwestProbe {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn active_injection_fires_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let target = format!("http://127.0.0.1:{port}/item?id=1&next=/home");
+        let findings =
+            redclaw_dast::active::run_active_injection(&probe(), &[target], &redclaw_dast::NoProgress)
+                .await
+                .expect("active injection ran");
+        let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
+        let has = |needle: &str| titles.iter().any(|t| t.contains(needle));
+        assert!(has("SQL error"), "expected a SQLi finding, got {titles:?}");
+        assert!(has("unescaped reflection"), "expected an XSS finding, got {titles:?}");
+        assert!(has("path traversal"), "expected a traversal finding, got {titles:?}");
+        assert!(has("redirects off-site"), "expected an open-redirect finding, got {titles:?}");
+    }
+
+    #[tokio::test]
+    async fn api_pentest_flags_broken_auth_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let base = format!("http://127.0.0.1:{port}");
+        let spec = serde_json::json!({
+            "openapi": "3.0.0",
+            "security": [{ "bearerAuth": [] }],
+            "paths": { "/users/{id}": { "get": {} } }
+        });
+        let findings = redclaw_dast::api::run_api_pentest(
+            &probe(),
+            &base,
+            &spec,
+            &[],
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("api pentest ran");
+        assert!(
+            findings.iter().any(|f| f.title.contains("without credentials")),
+            "expected a broken-auth finding, got {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+}

@@ -245,7 +245,7 @@ async fn sql_probe<P: ActiveProbe>(
         return Ok(Some(
             Finding::new(
                 fp("sqli", url, name),
-                format!("sql-string-build: SQL error provoked via `{name}`"),
+                format!("sqli: SQL error provoked via `{name}`"),
                 "web-injection",
                 PoE::Reproduced,
                 Severity::High,
@@ -314,7 +314,7 @@ async fn traversal_probe<P: ActiveProbe>(
             return Ok(Some(
                 Finding::new(
                     fp("path-traversal", url, "path"),
-                    format!("dangerous-sink: path traversal leaked {file}"),
+                    format!("path-traversal: path traversal leaked {file}"),
                     "web-injection",
                     PoE::Proven,
                     Severity::Critical,
