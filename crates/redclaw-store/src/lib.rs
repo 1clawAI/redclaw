@@ -106,10 +106,10 @@ impl StorageBackend for SqliteStore {
         }
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| StoreError::Crypto)?;
         let ct = self
             .cipher
-            .encrypt(nonce, plaintext)
+            .encrypt(&nonce, plaintext)
             .map_err(|_| StoreError::Crypto)?;
         sqlx::query("INSERT INTO blobs (hash, nonce, ct) VALUES (?, ?, ?)")
             .bind(&hash)
@@ -128,10 +128,10 @@ impl StorageBackend for SqliteStore {
         let Some(row) = row else { return Ok(None) };
         let nonce_bytes: Vec<u8> = row.try_get("nonce")?;
         let ct: Vec<u8> = row.try_get("ct")?;
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| StoreError::Crypto)?;
         let pt = self
             .cipher
-            .decrypt(nonce, ct.as_ref())
+            .decrypt(&nonce, ct.as_ref())
             .map_err(|_| StoreError::Crypto)?;
         Ok(Some(pt))
     }
