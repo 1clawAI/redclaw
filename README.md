@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".github/banner.png" alt="RedClaw — Attack your own agent, before someone else does. Open source · AGPL · by 1Claw" width="100%">
+</p>
+
 # RedClaw
 
 **An AI-native pentester with a first-class agent red-team.** RedClaw does the
