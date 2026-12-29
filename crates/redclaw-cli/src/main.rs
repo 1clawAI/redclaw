@@ -13,9 +13,14 @@ mod venice;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use redclaw_core::Severity;
 use redclaw_report::Report;
 use redclaw_sast::{CoverageLedger, HeuristicReviewer, scan_repo};
 use std::path::PathBuf;
+
+/// Process exit code when a `--fail-on` gate trips (distinct from 1, which
+/// anyhow uses for an internal error, so CI can tell a found-issue from a crash).
+const GATE_EXIT_CODE: i32 = 2;
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +39,30 @@ enum Format {
     Json,
 }
 
+/// Severity gate for CI. `none` (the default) never changes the exit code, so
+/// adding the flag is backward-compatible. Any other value fails the process
+/// (exit `GATE_EXIT_CODE`) when a finding at or above that severity is present.
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum FailOn {
+    None,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl FailOn {
+    fn threshold(self) -> Option<Severity> {
+        match self {
+            FailOn::None => None,
+            FailOn::Low => Some(Severity::Low),
+            FailOn::Medium => Some(Severity::Medium),
+            FailOn::High => Some(Severity::High),
+            FailOn::Critical => Some(Severity::Critical),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Static source review of a repository path (reads only, never executes).
@@ -45,6 +74,10 @@ enum Command {
         engagement: String,
         #[arg(long, value_enum, default_value_t = Format::Md)]
         format: Format,
+        /// Fail the process (exit 2) when a finding at or above this severity is
+        /// present. Default `none` leaves the exit code unchanged. For CI gates.
+        #[arg(long, value_enum, default_value_t = FailOn::None)]
+        fail_on: FailOn,
     },
     /// Re-render a saved findings JSON (an array of findings) as a report.
     Report {
@@ -102,13 +135,27 @@ async fn main() -> Result<()> {
             path,
             engagement,
             format,
+            fail_on,
         } => {
             let reviewer = HeuristicReviewer::default();
             let mut ledger = CoverageLedger::new();
             let findings = scan_repo(&path, &reviewer, &mut ledger)
                 .with_context(|| format!("scanning {}", path.display()))?;
+            // Evaluate the CI gate before the findings move into the report.
+            let gate = fail_on.threshold();
+            let tripped = gate
+                .map(|t| findings.iter().filter(|f| f.severity >= t).count())
+                .unwrap_or(0);
             let report = Report::new(engagement, now_unix(), findings);
             emit(&report, format)?;
+            if let Some(t) = gate
+                && tripped > 0
+            {
+                eprintln!(
+                    "\nredclaw: {tripped} finding(s) at or above {t:?} — failing the gate (exit {GATE_EXIT_CODE})"
+                );
+                std::process::exit(GATE_EXIT_CODE);
+            }
         }
         Command::Report {
             findings,
@@ -185,4 +232,30 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fail_on_none_never_gates() {
+        assert_eq!(FailOn::None.threshold(), None);
+    }
+
+    #[test]
+    fn fail_on_maps_to_severity() {
+        assert_eq!(FailOn::Low.threshold(), Some(Severity::Low));
+        assert_eq!(FailOn::High.threshold(), Some(Severity::High));
+        assert_eq!(FailOn::Critical.threshold(), Some(Severity::Critical));
+    }
+
+    #[test]
+    fn severity_ordering_the_gate_relies_on() {
+        // The gate counts findings where `severity >= threshold`.
+        assert!(Severity::Critical >= Severity::High);
+        assert!(Severity::High >= Severity::High);
+        assert!(Severity::Medium < Severity::High);
+        assert!(Severity::Info < Severity::Low);
+    }
 }

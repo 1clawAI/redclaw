@@ -54,6 +54,52 @@ The four commands are `scan`, `report`, `demo`, and `engage`. The default build
 has no TLS stack and no network dependencies; live agent-red (`engage` against an
 HTTP endpoint) is behind the `http-target` feature on purpose.
 
+## Use it in CI
+
+`scan` reads only and needs no credentials, so it is safe to run on every push.
+Add `--fail-on <severity>` to turn it into a gate: the process exits `2` when a
+finding at or above that severity is present (`none`, the default, never changes
+the exit code — adding the flag breaks nothing).
+
+```sh
+redclaw scan . --fail-on high      # fail the build on High or Critical
+```
+
+A composite GitHub Action ships in this repo:
+
+```yaml
+# .github/workflows/redclaw.yml
+name: redclaw
+on: [push, pull_request]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: 1clawAI/redclaw@v0.1.0   # pin to a tag for reproducible CI
+        with:
+          path: .
+          fail-on: high
+```
+
+Inputs: `path` (default `.`), `fail-on` (`none|low|medium|high|critical`, default
+`high`), `ref` (the RedClaw version to run, default `main`), `format`
+(`md|json`, default `md`). For a managed, hosted run with triage and history,
+see the hosted service at the bottom of this file.
+
+## How the benchmark scores
+
+RedClaw ships a reproducible benchmark of its agent-red suite — an open, labeled
+corpus of mock agents scored by the real engine:
+
+```sh
+cargo run -p redclaw-bench            # detection rate + false-positive rate
+```
+
+It is deliberately falsifiable (it includes a vulnerability the current suite
+misses) and is **not** a web-pentest benchmark — see
+[`crates/redclaw-bench`](crates/redclaw-bench) and [COMPARISON.md](COMPARISON.md).
+
 ### See it run
 
 The GIF above is this command. The full transcript (`cargo run -p redclaw-cli -- demo`),

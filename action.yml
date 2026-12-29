@@ -1,0 +1,52 @@
+name: "RedClaw Scan"
+description: "Static agent-security scan. Fails the build when a finding at or above a chosen severity is present."
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  path:
+    description: "Directory to scan (relative to your checked-out repo)."
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail the build on a finding at or above this severity: none | low | medium | high | critical."
+    required: false
+    default: "high"
+  ref:
+    description: "RedClaw version to run — a git tag or branch of 1clawAI/redclaw. Pin to a tag for reproducible CI."
+    required: false
+    default: "main"
+  format:
+    description: "Report format printed to the job log: md | json."
+    required: false
+    default: "md"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable as of 2026-10-12
+    - name: Fetch RedClaw (${{ inputs.ref }})
+      shell: bash
+      run: |
+        set -euo pipefail
+        rm -rf "${RUNNER_TEMP}/redclaw-engine"
+        git clone --depth 1 --branch "${{ inputs.ref }}" \
+          https://github.com/1clawAI/redclaw "${RUNNER_TEMP}/redclaw-engine"
+    - name: Cache the build
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: "${{ runner.temp }}/redclaw-engine -> target"
+        key: "${{ inputs.ref }}"
+    - name: Build the CLI
+      shell: bash
+      working-directory: ${{ runner.temp }}/redclaw-engine
+      run: cargo build --release -p redclaw-cli --locked
+    - name: Scan
+      shell: bash
+      run: |
+        set -euo pipefail
+        "${RUNNER_TEMP}/redclaw-engine/target/release/redclaw" scan "${{ inputs.path }}" \
+          --format "${{ inputs.format }}" \
+          --fail-on "${{ inputs.fail-on }}"
