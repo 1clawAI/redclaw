@@ -791,6 +791,7 @@ fn attribution_headers(engagement_id: &str) -> reqwest::header::HeaderMap {
     h
 }
 
+#[cfg(feature = "http-target")]
 async fn run_dast(
     dp: &DastPlan,
     engagement_id: &str,
@@ -1120,7 +1121,11 @@ fn fp_short(host: &str) -> String {
 }
 
 #[cfg(not(feature = "http-target"))]
-async fn run_dast(_dp: &DastPlan, _progress: &dyn ProgressSink) -> Result<Vec<Finding>> {
+async fn run_dast(
+    _dp: &DastPlan,
+    _engagement_id: &str,
+    _progress: &dyn ProgressSink,
+) -> Result<Vec<Finding>> {
     bail!(
         "this build has no HTTP client: rebuild with `--features http-target`          to run passive web checks (the default AGPL build ships TLS-free)"
     )
@@ -1208,6 +1213,7 @@ async fn run_agentred(
 async fn run_agentred(
     _ar: &AgentredPlan,
     _allow_techniques: &[String],
+    _engagement_id: &str,
     _progress: &dyn ProgressSink,
 ) -> Result<Vec<Finding>> {
     bail!(
