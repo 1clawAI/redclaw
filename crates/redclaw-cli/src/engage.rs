@@ -741,18 +741,30 @@ async fn run_net(np: &NetSection, progress: &dyn ProgressSink) -> Result<Vec<Fin
         // and an attested owned-host list); the built-in probe never authenticates.
         cred_probe: np.cred_probe,
     };
+    // Prefer the richer nmap probe (service/version detection) when nmap is on
+    // PATH; otherwise the dependency-free TCP connect-scan. Both are connect
+    // scans — no raw sockets — so neither needs a privileged runner.
+    let use_nmap = crate::net_probe::nmap_available().await;
     progress.emit(&step(
         format!(
-            "net: TCP connect-scan, {} cidr(s), {} port(s) @ {} pps",
+            "net: {}, {} cidr(s), {} port(s) @ {} pps",
+            if use_nmap {
+                "nmap connect-scan + version detection"
+            } else {
+                "TCP connect-scan"
+            },
             scope.cidrs.len(),
             scope.ports.len(),
             scope.rate_pps
         ),
         None,
     ));
-    let findings = run_net_pentest(&crate::net_probe::TcpConnectProbe, &scope, &NoProgress)
-        .await
-        .map_err(|e| anyhow::anyhow!("net scan: {e}"))?;
+    let findings = if use_nmap {
+        run_net_pentest(&crate::net_probe::NmapProbe, &scope, &NoProgress).await
+    } else {
+        run_net_pentest(&crate::net_probe::TcpConnectProbe, &scope, &NoProgress).await
+    }
+    .map_err(|e| anyhow::anyhow!("net scan: {e}"))?;
     progress.emit(&step(
         "net: scan complete".into(),
         Some(format!("findings: {}", findings.len())),
