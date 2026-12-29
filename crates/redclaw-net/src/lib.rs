@@ -129,11 +129,13 @@ pub struct TlsPosture {
     pub cert_expires_in_days: Option<i64>,
 }
 
-/// An injected network scanner. The CLI implements it (nmap/masscan behind the
-/// `net-target` feature); the core carries no scanner.
+/// An injected network scanner. The CLI implements it (a TCP-connect probe
+/// built in, nmap/masscan behind the `net-target` feature); the core carries no
+/// scanner. One task targets a CIDR, so a probe returns every host that
+/// answered — the orchestrator scope-checks each before using it.
 pub trait NetProbe {
     #[allow(async_fn_in_trait)]
-    async fn scan(&self, task: &ScanTask) -> Result<Observed, NetError>;
+    async fn scan(&self, task: &ScanTask) -> Result<Vec<Observed>, NetError>;
 }
 
 /// Parse a port spec ("22,80,443,8000-8010") into a sorted, deduped, capped list.
@@ -252,25 +254,26 @@ pub async fn run_net_pentest<P: NetProbe>(
             task.ports.len(),
             task.rate_pps
         ));
-        let observed = probe.scan(&task).await?;
-        // Defense in depth: ignore any host the probe returned that is not in
-        // the signed scope.
-        if !scope_contains_ip(scope, &observed.host) {
-            progress.step(&format!(
-                "net: dropped out-of-scope host {} returned by probe",
-                observed.host
-            ));
-            continue;
-        }
-        out.extend(services::analyze_services(&observed));
-        if scope.appliance_checks {
-            for p in &observed.ports {
-                out.extend(appliance::analyze_appliance(
-                    &observed.host,
-                    p.port,
-                    p.banner.as_deref(),
-                    p.product.as_deref(),
+        for observed in probe.scan(&task).await? {
+            // Defense in depth: ignore any host the probe returned that is not in
+            // the signed scope.
+            if !scope_contains_ip(scope, &observed.host) {
+                progress.step(&format!(
+                    "net: dropped out-of-scope host {} returned by probe",
+                    observed.host
                 ));
+                continue;
+            }
+            out.extend(services::analyze_services(&observed));
+            if scope.appliance_checks {
+                for p in &observed.ports {
+                    out.extend(appliance::analyze_appliance(
+                        &observed.host,
+                        p.port,
+                        p.banner.as_deref(),
+                        p.product.as_deref(),
+                    ));
+                }
             }
         }
     }
@@ -333,9 +336,9 @@ mod tests {
     // network, the same method as the Phase 1-2 integration tests.
     struct FakeProbe;
     impl NetProbe for FakeProbe {
-        async fn scan(&self, task: &ScanTask) -> Result<Observed, NetError> {
+        async fn scan(&self, task: &ScanTask) -> Result<Vec<Observed>, NetError> {
             assert_eq!(task.target, "203.0.113.0/28");
-            Ok(Observed {
+            Ok(vec![Observed {
                 host: "203.0.113.7".into(),
                 ports: vec![
                     ObservedPort {
@@ -362,7 +365,7 @@ mod tests {
                         unauth_access: None,
                     },
                 ],
-            })
+            }])
         }
     }
 
@@ -398,8 +401,8 @@ mod tests {
     async fn out_of_scope_host_is_dropped() {
         struct StrayProbe;
         impl NetProbe for StrayProbe {
-            async fn scan(&self, _t: &ScanTask) -> Result<Observed, NetError> {
-                Ok(Observed {
+            async fn scan(&self, _t: &ScanTask) -> Result<Vec<Observed>, NetError> {
+                Ok(vec![Observed {
                     host: "8.8.8.8".into(), // not in scope
                     ports: vec![ObservedPort {
                         port: 22,
@@ -411,7 +414,7 @@ mod tests {
                         tls: None,
                         unauth_access: None,
                     }],
-                })
+                }])
             }
         }
         let scope = NetScope {

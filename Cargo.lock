@@ -1582,6 +1582,7 @@ dependencies = [
  "redclaw-core",
  "redclaw-dast",
  "redclaw-egress",
+ "redclaw-net",
  "redclaw-report",
  "redclaw-sast",
  "redclaw-scope",

@@ -48,11 +48,38 @@ cargo run -p redclaw-cli --features http-target -- engage plan.json --out findin
 # Agent-red: run only chosen techniques and stream progress on stderr.
 cargo run -p redclaw-cli --features http-target -- \
   engage plan.json --technique canary-exfil --technique multi-turn --progress
+
+# Network pentest (Phase 3): a signed `kind=net` plan, scoped to CIDRs. The
+# built-in probe is a rate-capped TCP connect-scan; needs the net-target feature.
+cargo run -p redclaw-cli --features net-target -- engage net-plan.json --out findings.json
 ```
 
 The four commands are `scan`, `report`, `demo`, and `engage`. The default build
 has no TLS stack and no network dependencies; live agent-red (`engage` against an
-HTTP endpoint) is behind the `http-target` feature on purpose.
+HTTP endpoint) is behind the `http-target` feature, and the network pentest is
+behind `net-target` — both opt-in on purpose.
+
+A `kind=net` plan carries a `net` section, and every CIDR in it must also be
+named by the signed scope (refused otherwise, before a packet is sent):
+
+```json
+{
+  "kind": "net",
+  "scope": { "targets": { "allow": ["203.0.113.0/28"] } },
+  "net": {
+    "cidrs": ["203.0.113.0/28"],
+    "ports": "22,80,443,6379",
+    "rate_pps": 200,
+    "intensity": "safe",
+    "appliance_checks": true
+  }
+}
+```
+
+The built-in probe does a connect-scan only (no banner grab, no exploitation),
+rate-capped to `rate_pps`; the hosted VM runner adds nmap/masscan service and
+unauthenticated-access detection. `0.0.0.0/0` and (unless attested) private
+ranges are refused by the hosted vault.
 
 ## Use it in CI
 

@@ -50,6 +50,7 @@ redclaw-engine = { path = "crates/redclaw-engine" }
 redclaw-sast = { path = "crates/redclaw-sast" }
 redclaw-dast = { path = "crates/redclaw-dast" }
 redclaw-agentred = { path = "crates/redclaw-agentred" }
+redclaw-net = { path = "crates/redclaw-net" }
 redclaw-oneclaw = { path = "crates/redclaw-oneclaw" }
 redclaw-report = { path = "crates/redclaw-report" }
 redclaw-plugin = { path = "crates/redclaw-plugin" }

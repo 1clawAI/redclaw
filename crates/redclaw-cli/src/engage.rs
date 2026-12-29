@@ -70,6 +70,43 @@ pub enum Kind {
     Sast,
     Agentred,
     Dast,
+    Net,
+}
+
+/// How hard the network sweep probes. `Aggressive` is deliberately absent.
+#[derive(Debug, Default, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum NetIntensity {
+    #[default]
+    Safe,
+    Standard,
+}
+
+fn default_net_rate_pps() -> u32 {
+    200
+}
+
+/// A network-pentest plan section (Phase 3). Every CIDR must also appear in the
+/// signed scope; the probe only connects to hosts inside them.
+// Without `net-target`, `run_net` ignores these fields (it bails), so the
+// default build would warn them unread. `cidrs` is read in both builds.
+#[cfg_attr(not(feature = "net-target"), allow(dead_code))]
+#[derive(Debug, Deserialize)]
+pub struct NetSection {
+    /// Explicit CIDRs (or bare IPs). Never `0.0.0.0/0`; the hosted vault also
+    /// rejects our own ranges and (unless attested) RFC1918.
+    pub cidrs: Vec<String>,
+    /// Port spec, e.g. "22,80,443,6379". Parsed and capped by the engine.
+    pub ports: String,
+    /// Hard packets-per-second cap. Clamped to a sane ceiling.
+    #[serde(default = "default_net_rate_pps")]
+    pub rate_pps: u32,
+    #[serde(default)]
+    pub intensity: NetIntensity,
+    #[serde(default)]
+    pub appliance_checks: bool,
+    #[serde(default)]
+    pub cred_probe: bool,
 }
 
 /// What an agent-red target speaks.
@@ -214,6 +251,8 @@ pub struct EngagementPlan {
     pub agentred: Option<AgentredPlan>,
     #[serde(default)]
     pub dast: Option<DastPlan>,
+    #[serde(default)]
+    pub net: Option<NetSection>,
 }
 
 /// The `data:` payloads of a server-sent-events body, in order.
@@ -662,7 +701,68 @@ pub async fn run_plan_with(
             }
             run_dast(dp, progress).await
         }
+        Kind::Net => {
+            let np = plan
+                .net
+                .as_ref()
+                .context("kind=net requires a `net` section")?;
+            // Every CIDR must be named by the signed scope, checked before any
+            // packet, so a signed run cannot be aimed at another network.
+            for c in &np.cidrs {
+                require_in_scope(&scope, "network cidr", c)?;
+            }
+            run_net(np, progress).await
+        }
     }
+}
+
+/// Run a network pentest with the built-in TCP connect-scan probe. Behind the
+/// `net-target` feature so the default build does no raw network egress.
+#[cfg(feature = "net-target")]
+async fn run_net(np: &NetSection, progress: &dyn ProgressSink) -> Result<Vec<Finding>> {
+    use redclaw_net::{Intensity, NetScope, NoProgress, run_net_pentest};
+    /// Cap on distinct ports per scan, mirrored by the hosted vault.
+    const MAX_PORTS: usize = 64;
+    /// Ceiling on the pps rate a plan can request from the CLI.
+    const MAX_RATE_PPS: u32 = 1000;
+
+    let ports = redclaw_net::parse_ports(&np.ports, MAX_PORTS)
+        .map_err(|e| anyhow::anyhow!("net ports: {e}"))?;
+    let scope = NetScope {
+        cidrs: np.cidrs.clone(),
+        ports,
+        rate_pps: np.rate_pps.clamp(1, MAX_RATE_PPS),
+        intensity: match np.intensity {
+            NetIntensity::Safe => Intensity::Safe,
+            NetIntensity::Standard => Intensity::Standard,
+        },
+        appliance_checks: np.appliance_checks,
+        // cred_probe is honoured only in the hosted runner (it needs a CredProbe
+        // and an attested owned-host list); the built-in probe never authenticates.
+        cred_probe: np.cred_probe,
+    };
+    progress.emit(&step(
+        format!(
+            "net: TCP connect-scan, {} cidr(s), {} port(s) @ {} pps",
+            scope.cidrs.len(),
+            scope.ports.len(),
+            scope.rate_pps
+        ),
+        None,
+    ));
+    let findings = run_net_pentest(&crate::net_probe::TcpConnectProbe, &scope, &NoProgress)
+        .await
+        .map_err(|e| anyhow::anyhow!("net scan: {e}"))?;
+    progress.emit(&step(
+        "net: scan complete".into(),
+        Some(format!("findings: {}", findings.len())),
+    ));
+    Ok(findings)
+}
+
+#[cfg(not(feature = "net-target"))]
+async fn run_net(_np: &NetSection, _progress: &dyn ProgressSink) -> Result<Vec<Finding>> {
+    anyhow::bail!("kind=net needs a network-capable build: rebuild with `--features net-target`")
 }
 
 #[cfg(feature = "http-target")]
@@ -1188,6 +1288,9 @@ pub async fn run_from_file(
     if matches!(plan.kind, Kind::Dast) && plan.dast.is_none() {
         bail!("kind=dast requires a `dast` section");
     }
+    if matches!(plan.kind, Kind::Net) && plan.net.is_none() {
+        bail!("kind=net requires a `net` section");
+    }
     if !techniques.is_empty() {
         if !matches!(plan.kind, Kind::Agentred) {
             bail!("--technique applies to agent-red engagements only");
@@ -1247,6 +1350,7 @@ mod tests {
             sast,
             agentred: None,
             dast: None,
+            net: None,
         }
     }
 
@@ -1280,6 +1384,82 @@ mod tests {
         // The repo is walked and reviewed (coverage exercised); the call succeeds.
         let _ = findings;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "net-target")]
+    fn signed_net_plan(spec: ScopeSpec, now: i64, net: NetSection) -> EngagementPlan {
+        let scope = spec.clone().freeze().unwrap();
+        let key = signing_key_from_seed([3u8; 32]);
+        let auth = Authorization::sign(
+            AuthorizationClaims {
+                engagement_id: "t".into(),
+                scope_hash: scope.hash_hex().to_string(),
+                operator_pubkey: String::new(),
+                issued_at: now - 1,
+                expires_at: now + 3600,
+                nonce: "n".into(),
+            },
+            &key,
+        );
+        EngagementPlan {
+            engagement_id: "t".into(),
+            kind: Kind::Net,
+            scope: spec,
+            authorization: auth,
+            sast: None,
+            agentred: None,
+            dast: None,
+            net: Some(net),
+        }
+    }
+
+    #[cfg(feature = "net-target")]
+    #[tokio::test]
+    async fn net_dispatch_runs_in_scope_and_gates_out_of_scope() {
+        // A loopback listener gives the connect-scan something real to find.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_scope = ScopeSpec {
+            targets: RuleSet {
+                allow: vec![Matcher::Exact("127.0.0.1/32".into())],
+                deny: vec![],
+            },
+            ..Default::default()
+        };
+        let net = NetSection {
+            cidrs: vec!["127.0.0.1/32".into()],
+            ports: format!("{port}"),
+            rate_pps: 1000,
+            intensity: NetIntensity::Safe,
+            appliance_checks: false,
+            cred_probe: false,
+        };
+        let plan = signed_net_plan(in_scope.clone(), 1_000_000, net);
+        // In scope: the dispatch, scope-check, probe and analysis all run. The
+        // ephemeral port is not a "sensitive" service, so findings may be empty;
+        // the point is the whole net path executes without error.
+        run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
+            .await
+            .expect("in-scope net run should succeed");
+
+        // Out of scope: the signed-scope gate must refuse a CIDR the scope never
+        // authorized, before any packet.
+        let stray = NetSection {
+            cidrs: vec!["203.0.113.0/32".into()],
+            ports: "22".into(),
+            rate_pps: 200,
+            intensity: NetIntensity::Safe,
+            appliance_checks: false,
+            cred_probe: false,
+        };
+        let plan = signed_net_plan(in_scope, 1_000_000, stray);
+        let err = run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
+            .await
+            .expect_err("out-of-scope CIDR must be refused");
+        assert!(
+            err.to_string().contains("scope") || format!("{err:#}").contains("scope"),
+            "expected a scope refusal, got: {err:#}"
+        );
     }
 
     /// A minimal loopback HTTP agent speaking the engage contract: GET returns a
@@ -1361,6 +1541,7 @@ mod tests {
                 adaptive: None,
             }),
             dast: None,
+            net: None,
         };
         let findings = run_plan_with(&plan, 1_000_000, &[], &NoopProgress)
             .await
@@ -1399,6 +1580,7 @@ mod tests {
             }),
             agentred: None,
             dast: None,
+            net: None,
         };
         assert!(
             run_plan_with(&plan, 1_000_000, &[], &NoopProgress)

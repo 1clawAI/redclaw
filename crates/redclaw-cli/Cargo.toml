@@ -30,9 +30,15 @@ serde = { workspace = true }
 # hosted runner builds with `--features http-target`. The TLS-stack licensing is
 # a counsel-gate item (see SPEC §0).
 reqwest = { workspace = true, optional = true }
+# Optional: Phase 3 network pentest. OFF by default so the distributed build does
+# no raw network egress unless explicitly enabled (same stance as http-target).
+# The built-in probe is a dependency-free TCP connect-scan; nmap/masscan run in
+# the hosted VM runner, not here.
+redclaw-net = { workspace = true, optional = true }
 
 [features]
 http-target = ["dep:reqwest"]
+net-target = ["dep:redclaw-net"]
 
 [dev-dependencies]
 tempfile = "3"
