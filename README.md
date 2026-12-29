@@ -59,6 +59,10 @@ has no TLS stack and no network dependencies; live agent-red (`engage` against a
 HTTP endpoint) is behind the `http-target` feature, and the network pentest is
 behind `net-target` — both opt-in on purpose.
 
+Before running RedClaw in CI, read [PRIVACY.md](PRIVACY.md): what each command
+sends, what a runner can retain (JSON keeps a finding's `detail`; Markdown omits
+it), and when an adaptive run sends transcripts to a separate model.
+
 A `kind=net` plan carries a `net` section, and every CIDR in it must also be
 named by the signed scope (refused otherwise, before a packet is sent):
 
