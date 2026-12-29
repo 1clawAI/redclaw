@@ -85,6 +85,16 @@ deny-CIDR list and hard caps (prefix size, port count, rate) enforced before a
 scan is accepted, and credential probing is owned-hosts-only. Building with the
 network features is you taking responsibility for where it points.
 
+## 5a. Attributable traffic
+
+Every HTTP request RedClaw sends to a target carries an
+`X-RedClaw-Engagement` header with the engagement id, alongside a
+`redclaw-dast` User-Agent. A defender watching their own logs can tie the
+probe back to an authorized engagement and allowlist or ignore it, rather
+than treating it as an unexplained attack. (Raw network scanning can't carry
+an HTTP header; there the signed scope and the egress firewall are the
+controls.)
+
 ## 6. It's tested, and you can watch it
 
 The spine is covered by the test suite (`cargo test --workspace`), including the
