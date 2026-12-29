@@ -132,6 +132,11 @@ qwen tool-calling model), `VENICE_ENDPOINT` (default the public chat-completions
 URL). A frontier assistant declines to drive attack turns, which is why the
 driver is a separate, self-hostable model.
 
+An adaptive run sends data to that model even when the target agent is local:
+the goal, tool names and descriptions, the canary and sink, and — on later
+turns — the target's replies and tool-call arguments. [PRIVACY.md](PRIVACY.md)
+spells out exactly what leaves the machine and how to skip it.
+
 `--progress` streams one JSON object per line to **stderr** while stdout keeps
 emitting only the findings array. Each line is a complete JSON object with
 string fields `kind` (`step`|`probe`|`note`), `label`, `outcome`
