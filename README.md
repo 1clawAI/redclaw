@@ -87,6 +87,27 @@ Inputs: `path` (default `.`), `fail-on` (`none|low|medium|high|critical`, defaul
 (`md|json`, default `md`). For a managed, hosted run with triage and history,
 see the hosted service at the bottom of this file.
 
+## Fix, then prove it closed
+
+Every finding the report renders now carries a one-line **Remediation** — what to
+change, keyed to the finding's category (the hosted dashboard carries a richer
+version with MITRE ATLAS / OWASP mappings).
+
+After you fix something, re-run and prove it closed against the earlier run:
+
+```sh
+redclaw engage plan.json --out before.json     # baseline
+# ... apply the fix ...
+redclaw engage plan.json --out after.json       # re-run
+redclaw report after.json --baseline before.json
+#   reverify vs baseline: 1 fixed, 1 new, 2 still present
+#     fixed:   fp-...
+```
+
+The diff is by fingerprint (which excludes line numbers), so a finding that
+closed shows as `fixed` even if surrounding code moved. The hosted runner does
+the same across stored runs automatically.
+
 ## How the benchmark scores
 
 RedClaw ships a reproducible benchmark of its agent-red suite — an open, labeled

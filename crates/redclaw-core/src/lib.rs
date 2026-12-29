@@ -11,10 +11,12 @@ pub mod graph;
 pub mod hardlimits;
 mod killswitch;
 pub mod model;
+pub mod remediation;
 mod severity;
 
 pub use hardlimits::{Action, HardLimitError, guard_action, guard_vault_read, is_system_vault};
 pub use killswitch::KillSwitch;
+pub use remediation::remediation_for;
 pub use severity::Severity;
 
 use serde::{Deserialize, Serialize};

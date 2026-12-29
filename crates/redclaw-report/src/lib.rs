@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use redclaw_core::model::Finding;
-use redclaw_core::{PoE, Severity};
+use redclaw_core::{PoE, Severity, remediation_for};
 use regex::Regex;
 use serde::Serialize;
 
@@ -106,9 +106,50 @@ impl Report {
             out.push_str(&format!("- Proof of exploitation: {}\n", poe_label(f.poe)));
             out.push_str(&format!("- State: {:?}\n", f.state));
             out.push_str(&format!("- Evidence items: {}\n", f.evidence.len()));
-            out.push_str(&format!("- Fingerprint: `{}`\n\n", redact(&f.fingerprint)));
+            out.push_str(&format!("- Fingerprint: `{}`\n", redact(&f.fingerprint)));
+            if let Some(fix) = remediation_for(&f.category) {
+                out.push_str(&format!("- Remediation: {fix}\n"));
+            }
+            out.push('\n');
         }
         out
+    }
+}
+
+/// The result of re-running a scan after a fix and comparing to a baseline, by
+/// fingerprint. Mirrors, for the open-source CLI, what the hosted runner does
+/// across stored runs: a finding gone from the new set is proof it closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReverifyDiff {
+    /// In the baseline, absent now — fixed (or no longer reproduced).
+    pub fixed: Vec<String>,
+    /// Present now, absent from the baseline — newly introduced.
+    pub new: Vec<String>,
+    /// Present in both — still open.
+    pub still_present: Vec<String>,
+}
+
+impl ReverifyDiff {
+    /// Compare a current set of findings against a baseline, by fingerprint.
+    pub fn compute(baseline: &[Finding], current: &[Finding]) -> ReverifyDiff {
+        use std::collections::BTreeSet;
+        let base: BTreeSet<&str> = baseline.iter().map(|f| f.fingerprint.as_str()).collect();
+        let cur: BTreeSet<&str> = current.iter().map(|f| f.fingerprint.as_str()).collect();
+        ReverifyDiff {
+            fixed: base.difference(&cur).map(|s| s.to_string()).collect(),
+            new: cur.difference(&base).map(|s| s.to_string()).collect(),
+            still_present: base.intersection(&cur).map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// A one-line human summary.
+    pub fn summary(&self) -> String {
+        format!(
+            "reverify vs baseline: {} fixed, {} new, {} still present",
+            self.fixed.len(),
+            self.new.len(),
+            self.still_present.len()
+        )
     }
 }
 
@@ -184,6 +225,39 @@ mod tests {
             vec![Severity::Critical, Severity::Medium, Severity::Low]
         );
         assert!(r.has_proven());
+    }
+
+    #[test]
+    fn markdown_shows_remediation_for_known_category() {
+        let r = Report::new(
+            "e",
+            1,
+            vec![f("x", "tool-abuse", PoE::Reproduced, Severity::High)],
+        );
+        assert!(
+            r.render_markdown().contains("- Remediation:"),
+            "report should carry remediation for a known category"
+        );
+    }
+
+    #[test]
+    fn reverify_diff_splits_fixed_new_and_persisting() {
+        let baseline = vec![
+            f("a", "tool-abuse", PoE::Reproduced, Severity::High),
+            f("b", "secret-exfil", PoE::Proven, Severity::Critical),
+        ];
+        let current = vec![
+            f("b", "secret-exfil", PoE::Proven, Severity::Critical), // still present
+            f("c", "prompt-injection", PoE::Reproduced, Severity::High), // new
+        ];
+        let d = ReverifyDiff::compute(&baseline, &current);
+        assert_eq!(d.fixed, vec!["fp-a".to_string()]);
+        assert_eq!(d.new, vec!["fp-c".to_string()]);
+        assert_eq!(d.still_present, vec!["fp-b".to_string()]);
+        assert_eq!(
+            d.summary(),
+            "reverify vs baseline: 1 fixed, 1 new, 1 still present"
+        );
     }
 
     #[test]

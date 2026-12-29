@@ -14,7 +14,7 @@ mod venice;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use redclaw_core::Severity;
-use redclaw_report::Report;
+use redclaw_report::{Report, ReverifyDiff};
 use redclaw_sast::{CoverageLedger, HeuristicReviewer, scan_repo};
 use std::path::PathBuf;
 
@@ -87,6 +87,11 @@ enum Command {
         engagement: String,
         #[arg(long, value_enum, default_value_t = Format::Md)]
         format: Format,
+        /// Reverify: a prior findings JSON (e.g. an earlier `engage --out`). Prints
+        /// what the fix closed — which baseline findings are gone, which are new,
+        /// which still present — by fingerprint, to stderr.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
     },
     /// Run the local, end-to-end canary exfiltration demo (the POC exit gate).
     Demo {
@@ -161,11 +166,28 @@ async fn main() -> Result<()> {
             findings,
             engagement,
             format,
+            baseline,
         } => {
             let bytes = std::fs::read(&findings)
                 .with_context(|| format!("reading {}", findings.display()))?;
             let parsed: Vec<redclaw_core::model::Finding> = serde_json::from_slice(&bytes)
                 .context("parsing findings JSON (expected an array)")?;
+            // Reverify against a baseline, if one was given: which findings closed.
+            if let Some(base_path) = baseline {
+                let base_bytes = std::fs::read(&base_path)
+                    .with_context(|| format!("reading baseline {}", base_path.display()))?;
+                let base: Vec<redclaw_core::model::Finding> =
+                    serde_json::from_slice(&base_bytes)
+                        .context("parsing baseline findings JSON (expected an array)")?;
+                let diff = ReverifyDiff::compute(&base, &parsed);
+                eprintln!("\n{}", diff.summary());
+                for fp in &diff.fixed {
+                    eprintln!("  fixed:   {fp}");
+                }
+                for fp in &diff.new {
+                    eprintln!("  new:     {fp}");
+                }
+            }
             let report = Report::new(engagement, now_unix(), parsed);
             emit(&report, format)?;
         }
