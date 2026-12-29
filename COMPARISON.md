@@ -20,6 +20,7 @@ safe-by-construction hosted service.
 | Proof model | **PoE 0–3**, severity capped by proof; replayable evidence (record/replay MITM) | Report | Report |
 | Safe against a live target | **Signed deny-by-default scope, egress-as-network-control, sandboxed workers, injected-output boundary, hard limits** | Operator discipline | Operator discipline |
 | Hosted offering | **Yes** (approvals, spend caps, inspection via Shroud) | No | No |
+| Reproducible benchmark | **Yes — `redclaw-bench`, in-repo, runnable** (agent-red corpus) | Pentest benchmark (reported) | Pentest benchmark (reported) |
 
 ## The agent-red techniques
 
@@ -56,5 +57,14 @@ not optional dressing:
 - **Dedicated commercial AI-red-team products** (vendors that test LLM
   applications) are the most relevant comparison and are **not** benchmarked
   here; this document covers the open-source field.
+- **About the benchmark row.** RedClaw ships [`crates/redclaw-bench`](crates/redclaw-bench):
+  `cargo run -p redclaw-bench` runs the real technique engine against an open,
+  labeled corpus of mock agents and prints a detection rate and a
+  false-positive rate. It measures RedClaw's agent-red coverage — a different
+  thing from a classic web-pentest benchmark — so its number is **not**
+  comparable to ARTEX's or OpenHack's reported pentest scores, and we don't
+  present it as one. The corpus is deliberately not rigged to score 100%: it
+  includes a genuinely-vulnerable agent that RedClaw's current suite misses, so
+  the number stays falsifiable. Self-reported; reproduce it yourself.
 - Feature rows reflect each project's public README at the time of writing.
   Corrections welcome via PR.

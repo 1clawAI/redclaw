@@ -1562,6 +1562,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "redclaw-bench"
+version = "0.1.0"
+dependencies = [
+ "redclaw-agentred",
+ "redclaw-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "redclaw-cli"
 version = "0.1.0"
 dependencies = [
