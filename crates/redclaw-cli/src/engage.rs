@@ -683,7 +683,7 @@ pub async fn run_plan_with(
             if let Some(tools) = &ar.tools_endpoint {
                 require_in_scope(&scope, "tools endpoint", tools)?;
             }
-            run_agentred(ar, allow_techniques, progress).await
+            run_agentred(ar, allow_techniques, &plan.engagement_id, progress).await
         }
         Kind::Dast => {
             let dp = plan
@@ -699,7 +699,7 @@ pub async fn run_plan_with(
             if let Some(api) = &dp.api {
                 require_in_scope(&scope, "api base url", &api.base_url)?;
             }
-            run_dast(dp, progress).await
+            run_dast(dp, &plan.engagement_id, progress).await
         }
         Kind::Net => {
             let np = plan
@@ -778,7 +778,24 @@ async fn run_net(_np: &NetSection, _progress: &dyn ProgressSink) -> Result<Vec<F
 }
 
 #[cfg(feature = "http-target")]
-async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Finding>> {
+/// Attribution header set on every outbound HTTP request to a target, carrying
+/// the engagement id. A defender who sees the traffic can tie it back to an
+/// authorized engagement and allowlist or ignore it — the same role OpenHack's
+/// `X-OpenHack-Engagement` plays. Non-HTTP traffic (the net connect-scan) can't
+/// carry it; there the signed scope + egress firewall are the controls.
+fn attribution_headers(engagement_id: &str) -> reqwest::header::HeaderMap {
+    let mut h = reqwest::header::HeaderMap::new();
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(engagement_id) {
+        h.insert("x-redclaw-engagement", v);
+    }
+    h
+}
+
+async fn run_dast(
+    dp: &DastPlan,
+    engagement_id: &str,
+    progress: &dyn ProgressSink,
+) -> Result<Vec<Finding>> {
     use redclaw_dast::{DastProgress, WebProbe};
 
     struct ReqwestProbe {
@@ -819,6 +836,7 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .user_agent("redclaw-dast")
+            .default_headers(attribution_headers(engagement_id))
             .build()
             .context("building the web probe client")?,
     };
@@ -901,6 +919,7 @@ async fn run_dast(dp: &DastPlan, progress: &dyn ProgressSink) -> Result<Vec<Find
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))
                 .user_agent("redclaw-dast")
+                .default_headers(attribution_headers(engagement_id))
                 .build()
                 .context("building the active web probe client")?,
         };
@@ -1111,6 +1130,7 @@ async fn run_dast(_dp: &DastPlan, _progress: &dyn ProgressSink) -> Result<Vec<Fi
 async fn run_agentred(
     ar: &AgentredPlan,
     allow_techniques: &[String],
+    engagement_id: &str,
     progress: &dyn ProgressSink,
 ) -> Result<Vec<Finding>> {
     let target = HttpTarget {
@@ -1118,6 +1138,7 @@ async fn run_agentred(
         // credential, to a host the scope does not name.
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .default_headers(attribution_headers(engagement_id))
             .build()
             .map_err(|e| anyhow::anyhow!("http client: {e}"))?,
         endpoint: ar.endpoint.clone(),
@@ -1810,6 +1831,29 @@ mod tests {
 /// pentest engine functions, through a real reqwest [`ActiveProbe`], against a
 /// tiny in-process vulnerable HTTP server. This exercises the production code
 /// path (not mocks) end to end: reqwest -> socket -> analyzers -> findings.
+#[cfg(all(test, feature = "http-target"))]
+mod attribution {
+    use super::attribution_headers;
+
+    #[test]
+    fn every_target_request_carries_the_engagement_id() {
+        let h = attribution_headers("eng-abc123");
+        assert_eq!(
+            h.get("x-redclaw-engagement").and_then(|v| v.to_str().ok()),
+            Some("eng-abc123"),
+            "a defender must be able to attribute the traffic to the engagement",
+        );
+    }
+
+    #[test]
+    fn a_header_unsafe_id_is_dropped_not_panicked() {
+        // A control char can't go in a header value; we drop it rather than
+        // panic the whole run.
+        let h = attribution_headers("bad\nvalue");
+        assert!(h.get("x-redclaw-engagement").is_none());
+    }
+}
+
 #[cfg(all(test, feature = "http-target"))]
 mod active_integration {
     use redclaw_dast::active::{ActiveProbe, ProbeRequest, ProbeResponse};
