@@ -229,7 +229,8 @@ authoritative; in brief:
   `redclaw-engine` (planner/worker loop, budgets, resume), `redclaw-store`
   (encrypted, content-addressed SQLite), `redclaw-evidence` (replayable record).
 - **Capabilities** — `redclaw-sast` (static review), `redclaw-agentred` (live agent
-  attack techniques), `redclaw-dast` (dynamic/web probing).
+  attack techniques), `redclaw-dast` (dynamic/web probing), `redclaw-net`
+  (network pentest, beta: scoped rate-capped TCP connect-scan; hosted nmap/masscan path).
 - **LLM, report, CLI** — `redclaw-provider` (LLM seam), `redclaw-report`,
   `redclaw-cli`.
 - **Surfaces & integrations** — `redclaw-mcp` (MCP server), `redclaw-tui`,
