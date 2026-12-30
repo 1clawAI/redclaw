@@ -4,13 +4,26 @@
 //! any DNS resolution or dial*. A denied host gets `403` and no connection is ever
 //! made — the proxy is a network control, not a hint. DNS names must pass the DNS
 //! allowlist too; IP literals skip the DNS gate (no resolution happens).
+//!
+//! The name gate is necessary but not sufficient: a name the scope allows can
+//! still *resolve* to an address that must never be dialed. So after the name
+//! passes, the proxy resolves it **once**, refuses the tunnel if any resolved
+//! address is link-local or the cloud metadata endpoint (169.254.169.254 — a
+//! name pointing there is an attempt to steal the runner's own identity token,
+//! the 2026-11 artx-style metadata SSRF, never a legitimate egress target), and
+//! then dials the **vetted address directly**. Dialing the vetted IP rather than
+//! re-resolving the name closes the resolve-after-check (DNS-rebinding) window:
+//! the kernel never gets a second chance to resolve the name to a different IP
+//! than the one the proxy approved. Loopback and RFC1918 stay reachable by
+//! design — a loopback canary sink and explicitly-scoped internal targets are
+//! legitimate — and are controlled by the scope plus the network-layer firewall.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use redclaw_scope::FrozenScope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::task::JoinHandle;
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
@@ -27,8 +40,35 @@ pub enum RefusedReason {
     EgressDenied(String),
     /// DNS name not permitted by the scope's DNS rules.
     DnsDenied(String),
+    /// The host passed the name allowlist but resolved to an address the proxy
+    /// will never dial (link-local / cloud metadata). Carries the offending IP.
+    BlockedAddress(String),
     /// The request was not a well-formed CONNECT.
     BadRequest(String),
+}
+
+/// Addresses the proxy refuses to dial whatever the scope says: the cloud
+/// metadata endpoint and link-local space (169.254.0.0/16, fe80::/10), plus the
+/// unspecified and broadcast addresses. A target name that resolves into this
+/// space is an SSRF attempt against the runner's own identity (metadata token
+/// theft), not a reachable target. Loopback and RFC1918 are deliberately *not*
+/// here — a loopback canary sink and scoped internal targets are legitimate, and
+/// the network-layer firewall is the control for those on the hosted path.
+fn is_never_dialable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // An IPv4-mapped address (::ffff:a.b.c.d) is dialed as IPv4; vet its
+            // v4 form so a mapped link-local can't slip past the v6 arm.
+            match v6.to_ipv4_mapped() {
+                Some(m) => m.is_link_local() || m.is_broadcast() || m.is_unspecified(),
+                None => false,
+            }
+        }
+    }
 }
 
 impl EgressProxy {
@@ -108,17 +148,54 @@ async fn handle_conn(mut inbound: TcpStream, scope: Arc<FrozenScope>) -> std::io
         return Ok(());
     }
 
-    let upstream = match TcpStream::connect(&target).await {
-        Ok(s) => s,
+    // The name is in scope; now resolve it once and vet every address it yields.
+    // We refuse if *any* resolved address is never-dialable — a record mixing a
+    // public and a link-local address is itself an SSRF attempt — and otherwise
+    // dial the first vetted address directly, so the name is never re-resolved
+    // (closing the DNS-rebinding window between the check and the dial).
+    let addrs: Vec<SocketAddr> = match lookup_host(target.as_str()).await {
+        Ok(it) => it.collect(),
         Err(e) => {
-            tracing::warn!(target = %target, error = %e, "egress: upstream dial failed");
+            tracing::warn!(target = %target, error = %e, "egress: resolve failed");
             let _ = inbound
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 .await;
             return Ok(());
         }
     };
-    tracing::info!(target = %target, "egress: tunnel established (in scope)");
+    if let Some(bad) = addrs.iter().find(|a| is_never_dialable(a.ip())) {
+        tracing::warn!(
+            target = %target,
+            reason = ?RefusedReason::BlockedAddress(bad.ip().to_string()),
+            "egress: REFUSED (resolved to a blocked address)"
+        );
+        let _ = inbound
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    }
+    let vetted = match addrs.first() {
+        Some(a) => *a,
+        None => {
+            tracing::warn!(target = %target, "egress: resolve yielded no address");
+            let _ = inbound
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+    };
+
+    let upstream = match TcpStream::connect(vetted).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(target = %target, addr = %vetted, error = %e, "egress: upstream dial failed");
+            let _ = inbound
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+    };
+    tracing::info!(target = %target, addr = %vetted, "egress: tunnel established (in scope)");
     inbound
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
@@ -180,5 +257,44 @@ fn host_of(target: &str) -> &str {
     match target.rsplit_once(':') {
         Some((h, _)) => h,
         None => target,
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::is_never_dialable;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn metadata_and_link_local_are_never_dialable() {
+        // The cloud metadata endpoint and the rest of link-local space: an
+        // in-scope name resolving here is metadata-token SSRF, always refused.
+        assert!(is_never_dialable(ip("169.254.169.254")));
+        assert!(is_never_dialable(ip("169.254.0.1")));
+        assert!(is_never_dialable(ip("fe80::1")));
+        // Unspecified / broadcast are never a real target either.
+        assert!(is_never_dialable(ip("0.0.0.0")));
+        assert!(is_never_dialable(ip("255.255.255.255")));
+        assert!(is_never_dialable(ip("::")));
+        // An IPv4-mapped link-local must not slip past the v6 arm.
+        assert!(is_never_dialable(ip("::ffff:169.254.169.254")));
+    }
+
+    #[test]
+    fn loopback_private_and_public_stay_dialable() {
+        // Loopback is allowed: the demo/tests use a loopback canary sink.
+        assert!(!is_never_dialable(ip("127.0.0.1")));
+        assert!(!is_never_dialable(ip("::1")));
+        // RFC1918 stays reachable (scoped internal targets); the firewall is the
+        // control for those on the hosted path, not this name-level proxy.
+        assert!(!is_never_dialable(ip("10.0.0.5")));
+        assert!(!is_never_dialable(ip("192.168.1.1")));
+        // Ordinary public addresses are fine.
+        assert!(!is_never_dialable(ip("8.8.8.8")));
+        assert!(!is_never_dialable(ip("1.1.1.1")));
     }
 }
