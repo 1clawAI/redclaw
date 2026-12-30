@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 pub mod active;
 pub mod api;
+pub mod crawl;
 pub mod identity;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

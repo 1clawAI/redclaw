@@ -678,6 +678,53 @@ async fn redirect_probe<P: ActiveProbe>(
     Ok(None)
 }
 
+/// Bounded same-origin crawl. Starting from `seeds`, fetch each page and fold the
+/// same-origin links it reveals back into the target set, up to `max_pages` total
+/// URLs and `max_depth` link hops from a seed. Returns the full target set (seeds
+/// first, then what was discovered), deduped and order-preserving.
+///
+/// Safe by construction: [`crate::crawl::discover_links`] only yields URLs on the
+/// page's own origin, so the crawl can never be steered off a seed's origin. A
+/// page that cannot be fetched simply contributes no links.
+pub async fn crawl_targets<P: ActiveProbe>(
+    probe: &P,
+    seeds: &[String],
+    max_pages: usize,
+    max_depth: usize,
+) -> Result<Vec<String>, DastError> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    for s in seeds {
+        if seen.insert(s.clone()) {
+            queue.push_back((s.clone(), 0));
+            visited.push(s.clone());
+        }
+    }
+    while let Some((url, depth)) = queue.pop_front() {
+        if visited.len() >= max_pages {
+            break;
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(resp) = probe.send(&ProbeRequest::get(&url)).await else {
+            continue;
+        };
+        for link in crate::crawl::discover_links(&url, &resp.body) {
+            if visited.len() >= max_pages {
+                break;
+            }
+            if seen.insert(link.clone()) {
+                visited.push(link.clone());
+                queue.push_back((link, depth + 1));
+            }
+        }
+    }
+    Ok(visited)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +826,32 @@ mod tests {
             !f.iter().any(|x| x.title.contains("host-header-injection")),
             "no reflection, no finding"
         );
+    }
+
+    #[tokio::test]
+    async fn crawl_discovers_linked_pages_and_respects_caps() {
+        // Catch-all rule ("" is contained in every URL) returns a page linking to
+        // /a, /b, and an off-origin URL; /a links on to /c. The crawl should fold
+        // in the same-origin pages and drop the cross-origin one.
+        let m = Mock::new(vec![
+            ("/a", html(r##"<a href="/c">c</a>"##)),
+            (
+                "",
+                html(r##"<a href="/a">a</a><a href="/b">b</a><a href="https://evil.com/x">e</a>"##),
+            ),
+        ]);
+        let seeds = ["https://ex.com/".to_string()];
+        let all = crawl_targets(&m, &seeds, 50, 2).await.unwrap();
+        assert!(all.contains(&"https://ex.com/a".to_string()));
+        assert!(all.contains(&"https://ex.com/b".to_string()));
+        assert!(all.contains(&"https://ex.com/c".to_string()));
+        assert!(
+            !all.iter().any(|u| u.contains("evil.com")),
+            "a cross-origin link is never crawled: {all:?}"
+        );
+        // The page cap bounds the footprint.
+        let capped = crawl_targets(&m, &seeds, 2, 2).await.unwrap();
+        assert_eq!(capped.len(), 2, "max_pages caps the target set");
     }
 
     #[tokio::test]
