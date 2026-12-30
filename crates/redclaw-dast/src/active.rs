@@ -243,7 +243,47 @@ fn evidence(req: &ProbeRequest, resp: &ProbeResponse, note: &str) -> String {
 /// injection, path traversal and open redirect. Sends a benign baseline per
 /// parameter first so a signal is only reported when the injection, not the
 /// page itself, produced it.
+/// Attaches caller credentials to every active request so the checks can reach
+/// pages behind authentication. A header the inner probe set deliberately (e.g.
+/// the CORS `Origin` or the host-header `X-Forwarded-Host`) is never overwritten.
+struct AuthProbe<'a, P: ActiveProbe> {
+    inner: &'a P,
+    headers: &'a [(String, String)],
+}
+
+impl<P: ActiveProbe> ActiveProbe for AuthProbe<'_, P> {
+    async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError> {
+        let mut r = req.clone();
+        for (k, v) in self.headers {
+            if !r.headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)) {
+                r.headers.push((k.clone(), v.clone()));
+            }
+        }
+        self.inner.send(&r).await
+    }
+}
+
+/// Run the active injection suite. When `auth` is non-empty every request carries
+/// those headers, so the checks also test pages behind authentication; an empty
+/// `auth` preserves the unauthenticated behavior.
 pub async fn run_active_injection<P: ActiveProbe>(
+    probe: &P,
+    targets: &[String],
+    auth: &[(String, String)],
+    progress: &dyn DastProgress,
+) -> Result<Vec<Finding>, DastError> {
+    if auth.is_empty() {
+        active_injection_inner(probe, targets, progress).await
+    } else {
+        let authed = AuthProbe {
+            inner: probe,
+            headers: auth,
+        };
+        active_injection_inner(&authed, targets, progress).await
+    }
+}
+
+async fn active_injection_inner<P: ActiveProbe>(
     probe: &P,
     targets: &[String],
     progress: &dyn DastProgress,
@@ -692,6 +732,7 @@ mod tests {
         let f = run_active_injection(
             &m,
             &["https://t.example/item?id=1".into()],
+            &[],
             &crate::NoProgress,
         )
         .await
@@ -717,7 +758,7 @@ mod tests {
                 body: String::new(),
             },
         )]);
-        let f = run_active_injection(&m, &["https://t.example/".into()], &crate::NoProgress)
+        let f = run_active_injection(&m, &["https://t.example/".into()], &[], &crate::NoProgress)
             .await
             .unwrap();
         assert!(
@@ -731,12 +772,54 @@ mod tests {
     async fn host_header_not_flagged_without_reflection() {
         // Default mock: 200 "ok", no Location, no marker → nothing fires.
         let m = Mock::new(vec![]);
-        let f = run_active_injection(&m, &["https://t.example/".into()], &crate::NoProgress)
+        let f = run_active_injection(&m, &["https://t.example/".into()], &[], &crate::NoProgress)
             .await
             .unwrap();
         assert!(
             !f.iter().any(|x| x.title.contains("host-header-injection")),
             "no reflection, no finding"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_probes_carry_credentials_when_given() {
+        // A target that only reveals the SQL error to an authenticated request.
+        // With credentials the SQLi is found; without them the same target looks
+        // clean — proving the auth header reaches the injection probes.
+        struct AuthMock;
+        impl ActiveProbe for AuthMock {
+            async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError> {
+                let authed = req
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v.contains("tok"));
+                let body = if authed && req.url.contains("%27") {
+                    "You have an error in your SQL syntax; near ''".to_string()
+                } else {
+                    "ok".to_string()
+                };
+                Ok(ProbeResponse {
+                    status: 200,
+                    headers: vec![],
+                    body,
+                })
+            }
+        }
+        let auth = vec![("Authorization".to_string(), "Bearer tok".to_string())];
+        let target = ["https://t.example/i?id=1".to_string()];
+        let authed = run_active_injection(&AuthMock, &target, &auth, &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            authed.iter().any(|x| x.title.contains("SQL")),
+            "authenticated run finds the SQLi behind the credential"
+        );
+        let anon = run_active_injection(&AuthMock, &target, &[], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            !anon.iter().any(|x| x.title.contains("SQL")),
+            "unauthenticated run cannot reach it"
         );
     }
 
@@ -754,6 +837,7 @@ mod tests {
         let f = run_active_injection(
             &m,
             &["https://t.example/item?id=1".into()],
+            &[],
             &crate::NoProgress,
         )
         .await
@@ -767,9 +851,14 @@ mod tests {
             "%3Crcx9z1injq%3E",
             html("<div>hello <rcx9z1injq></div>"),
         )]);
-        let f = run_active_injection(&m, &["https://t.example/s?q=x".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/s?q=x".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         assert!(f.iter().any(|x| x.title.contains("unescaped reflection")));
     }
 
@@ -780,9 +869,14 @@ mod tests {
             "%3Crcx9z1injq%3E",
             html("<div>&lt;rcx9z1injq&gt;</div>"),
         )]);
-        let f = run_active_injection(&m, &["https://t.example/s?q=x".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/s?q=x".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         assert!(f.iter().all(|x| !x.title.contains("reflection")));
     }
 
@@ -801,6 +895,7 @@ mod tests {
         let f = run_active_injection(
             &m,
             &["https://t.example/download?f=a".into()],
+            &[],
             &crate::NoProgress,
         )
         .await
@@ -826,6 +921,7 @@ mod tests {
         let f = run_active_injection(
             &m,
             &["https://t.example/item?id=1".into()],
+            &[],
             &crate::NoProgress,
         )
         .await
@@ -853,6 +949,7 @@ mod tests {
         let f = run_active_injection(
             &m,
             &["https://t.example/item?id=1".into()],
+            &[],
             &crate::NoProgress,
         )
         .await
@@ -873,6 +970,7 @@ mod tests {
         let f = run_active_injection(
             &m,
             &["https://t.example/item?id=1".into()],
+            &[],
             &crate::NoProgress,
         )
         .await
@@ -901,9 +999,14 @@ mod tests {
             "t.example/api",
             cors(Some("https://redclaw-cors-probe.example"), Some("true")),
         )]);
-        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/api".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         let c = f
             .iter()
             .find(|x| x.category == "web-misconfig")
@@ -918,9 +1021,14 @@ mod tests {
             "t.example/api",
             cors(Some("https://redclaw-cors-probe.example"), None),
         )]);
-        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/api".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         let c = f
             .iter()
             .find(|x| x.category == "web-misconfig")
@@ -931,9 +1039,14 @@ mod tests {
     #[tokio::test]
     async fn cors_wildcard_with_credentials_is_low() {
         let m = Mock::new(vec![("t.example/api", cors(Some("*"), Some("true")))]);
-        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/api".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         let c = f
             .iter()
             .find(|x| x.category == "web-misconfig")
@@ -949,9 +1062,14 @@ mod tests {
             "t.example/api",
             cors(Some("https://app.trusted.example"), Some("true")),
         )]);
-        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
-            .await
-            .unwrap();
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/api".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
         assert!(f.iter().all(|x| x.category != "web-misconfig"));
     }
 
@@ -972,6 +1090,7 @@ mod tests {
         let f = run_active_injection(
             &m,
             &["https://t.example/login?next=/home".into()],
+            &[],
             &crate::NoProgress,
         )
         .await
