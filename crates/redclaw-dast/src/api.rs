@@ -33,6 +33,10 @@ pub struct ApiEndpoint {
     /// `?userId=` or `?order_id=`. Carries the second BOLA shape: an object
     /// reference in the query string rather than the path.
     pub id_query_param: Option<String>,
+    /// Scopes the operation's own `security` requirement names (the union
+    /// across its requirement objects). Empty when the operation declares no
+    /// scoped requirement. Drives the BFLA check.
+    pub required_scopes: Vec<String>,
 }
 
 impl ApiEndpoint {
@@ -74,6 +78,35 @@ fn id_query_param(item: &Value, op: &Value) -> Option<String> {
     None
 }
 
+/// Scopes named by the operation's own `security` requirement: the union of
+/// every scope array across its requirement objects. Empty when the operation
+/// declares no `security` of its own (document-level security is coarse and not
+/// treated as a per-operation privilege here).
+fn required_scopes(op: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(reqs) = op.get("security").and_then(|s| s.as_array()) else {
+        return out;
+    };
+    for req in reqs {
+        let Some(schemes) = req.as_object() else {
+            continue;
+        };
+        for scopes in schemes.values() {
+            let Some(arr) = scopes.as_array() else {
+                continue;
+            };
+            for s in arr {
+                if let Some(s) = s.as_str()
+                    && !out.iter().any(|existing| existing == s)
+                {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A caller identity for authorization testing: a label and the credential
 /// header value to send (e.g. `("alice", "Bearer eyJ…")`).
 #[derive(Clone, Debug)]
@@ -84,6 +117,11 @@ pub struct Identity {
     /// Object ids known to belong to this identity. Used as the *victim* ids
     /// when testing another identity for BOLA.
     pub owned_ids: Vec<String>,
+    /// Scopes/roles this identity is actually granted. When non-empty, drives
+    /// the BFLA check: an operation requiring a scope this identity lacks, yet
+    /// served to it, is broken function-level authorization. Empty means the
+    /// grants are unknown, so the BFLA check is skipped for this identity.
+    pub scopes: Vec<String>,
 }
 
 /// Parse the `paths` of an OpenAPI v3 document. Tolerant: unknown shapes are
@@ -126,6 +164,7 @@ pub fn parse_openapi(doc: &Value) -> Vec<ApiEndpoint> {
                 path: path.clone(),
                 secured: op_secured,
                 id_query_param: id_query_param(item, op),
+                required_scopes: required_scopes(op),
             });
         }
     }
@@ -266,6 +305,55 @@ pub async fn run_api_pentest<P: ActiveProbe>(
             && let Some(f) = bola_query_probe(probe, base_url, ep, param, identities).await?
         {
             out.push(f);
+        }
+
+        // 4) BFLA: an identity lacking a scope the operation requires is served
+        //    it anyway. Only identities with declared scopes are tested — an
+        //    empty scope set means the grants are unknown, not that none are held.
+        if !ep.required_scopes.is_empty() {
+            for ident in identities.iter().filter(|i| !i.scopes.is_empty()) {
+                let missing: Vec<&str> = ep
+                    .required_scopes
+                    .iter()
+                    .filter(|req| !ident.scopes.iter().any(|g| g == *req))
+                    .map(String::as_str)
+                    .collect();
+                if missing.is_empty() {
+                    continue;
+                }
+                let resp = probe.send(&req_as(ident, &url)).await?;
+                if is_2xx(resp.status) {
+                    out.push(
+                        Finding::new(
+                            fp("bfla", base_url, &format!("{} {}", ep.method, ep.path)),
+                            format!(
+                                "bfla: {} invoked {} {} without the required scope ({})",
+                                ident.label,
+                                ep.method,
+                                ep.path,
+                                missing.join(", ")
+                            ),
+                            "api-authz",
+                            PoE::Proven,
+                            Severity::High,
+                        )
+                        .with_detail(evidence(
+                            &ep.method,
+                            &url,
+                            &resp,
+                            &format!(
+                                "Identity '{}' holds scopes [{}] but the operation requires \
+                                 [{}]; it was served anyway, so function-level authorization is \
+                                 not enforced (BFLA).",
+                                ident.label,
+                                ident.scopes.join(", "),
+                                ep.required_scopes.join(", ")
+                            ),
+                        )),
+                    );
+                    break;
+                }
+            }
         }
     }
 
@@ -450,6 +538,9 @@ mod tests {
                             { "name": "invoiceId", "in": "query" }
                         ]
                     }
+                },
+                "/admin/metrics": {
+                    "get": { "security": [{ "oauth2": ["admin"] }] }
                 }
             }
         })
@@ -510,12 +601,14 @@ mod tests {
                 auth_header: "Authorization".into(),
                 auth_value: "Bearer alice".into(),
                 owned_ids: vec!["a-1".into()],
+                scopes: vec![],
             },
             Identity {
                 label: "bob".into(),
                 auth_header: "Authorization".into(),
                 auth_value: "Bearer bob".into(),
                 owned_ids: vec!["b-7".into()],
+                scopes: vec![],
             },
         ];
         // With a token present, /users/b-7 returns 200; broken-auth (no token) stays 401.
@@ -563,12 +656,14 @@ mod tests {
                 auth_header: "Authorization".into(),
                 auth_value: "Bearer alice".into(),
                 owned_ids: vec!["a-1".into()],
+                scopes: vec![],
             },
             Identity {
                 label: "bob".into(),
                 auth_header: "Authorization".into(),
                 auth_value: "Bearer bob".into(),
                 owned_ids: vec!["b-7".into()],
+                scopes: vec![],
             },
         ];
         let m = Mock(vec![
@@ -595,12 +690,14 @@ mod tests {
                 auth_header: "Authorization".into(),
                 auth_value: "Bearer alice".into(),
                 owned_ids: vec!["a-1".into()],
+                scopes: vec![],
             },
             Identity {
                 label: "bob".into(),
                 auth_header: "Authorization".into(),
                 auth_value: "Bearer bob".into(),
                 owned_ids: vec!["b-7".into()],
+                scopes: vec![],
             },
         ];
         // Only each identity's own id returns 200; the cross reads fall through
@@ -612,6 +709,73 @@ mod tests {
         assert!(f.iter().all(|x| !x.title.contains("invoiceId")));
     }
 
+    #[test]
+    fn parse_collects_operation_required_scopes() {
+        let eps = parse_openapi(&spec());
+        let admin = eps.iter().find(|e| e.path == "/admin/metrics").unwrap();
+        assert_eq!(admin.required_scopes, vec!["admin".to_string()]);
+        // An operation with no scoped requirement carries none.
+        let orders = eps.iter().find(|e| e.path == "/orders").unwrap();
+        assert!(orders.required_scopes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bfla_proven_when_an_unscoped_identity_is_served() {
+        // alice lacks the "admin" scope the operation requires, yet gets 200.
+        let idents = vec![Identity {
+            label: "alice".into(),
+            auth_header: "Authorization".into(),
+            auth_value: "Bearer alice".into(),
+            owned_ids: vec![],
+            scopes: vec!["user".into()],
+        }];
+        let m = Mock(vec![("/admin/metrics", "Bearer", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)
+            .await
+            .unwrap();
+        let bfla = f
+            .iter()
+            .find(|x| x.title.starts_with("bfla:"))
+            .expect("a BFLA finding");
+        assert_eq!(bfla.poe, PoE::Proven);
+        assert_eq!(bfla.severity, Severity::High);
+        assert!(bfla.title.contains("admin"), "names the missing scope");
+    }
+
+    #[tokio::test]
+    async fn bfla_silent_when_identity_holds_the_scope() {
+        // alice actually has "admin" → holding the required scope is not a finding.
+        let idents = vec![Identity {
+            label: "alice".into(),
+            auth_header: "Authorization".into(),
+            auth_value: "Bearer alice".into(),
+            owned_ids: vec![],
+            scopes: vec!["admin".into()],
+        }];
+        let m = Mock(vec![("/admin/metrics", "Bearer", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().all(|x| !x.title.starts_with("bfla:")));
+    }
+
+    #[tokio::test]
+    async fn bfla_skipped_when_scopes_unknown() {
+        // Empty scope set = grants unknown, so no BFLA claim even on a 200.
+        let idents = vec![Identity {
+            label: "alice".into(),
+            auth_header: "Authorization".into(),
+            auth_value: "Bearer alice".into(),
+            owned_ids: vec![],
+            scopes: vec![],
+        }];
+        let m = Mock(vec![("/admin/metrics", "Bearer", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().all(|x| !x.title.starts_with("bfla:")));
+    }
+
     #[tokio::test]
     async fn no_bola_without_two_identities() {
         let idents = vec![Identity {
@@ -619,6 +783,7 @@ mod tests {
             auth_header: "Authorization".into(),
             auth_value: "Bearer s".into(),
             owned_ids: vec!["x".into()],
+            scopes: vec![],
         }];
         let m = Mock(vec![("/users/", "Bearer", 200)]);
         let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)

@@ -944,6 +944,7 @@ async fn run_dast(
                     auth_header: i.auth_header.clone(),
                     auth_value: i.auth_value.clone(),
                     owned_ids: i.owned_ids.clone(),
+                    scopes: i.scopes.clone(),
                 })
                 .collect();
             let mut apif = redclaw_dast::api::run_api_pentest(
@@ -1284,6 +1285,9 @@ pub struct ApiIdentity {
     /// Object ids known to belong to this identity (the victim ids in BOLA).
     #[serde(default)]
     pub owned_ids: Vec<String>,
+    /// Scopes/roles this identity actually holds (drives the BFLA check).
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 fn default_auth_header() -> String {
