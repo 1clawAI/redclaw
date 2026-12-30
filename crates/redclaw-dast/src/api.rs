@@ -29,6 +29,10 @@ pub struct ApiEndpoint {
     /// Whether the operation requires authentication (operation-level security,
     /// or the document-level default when the operation declares none).
     pub secured: bool,
+    /// Name of an id-like **query** parameter the operation declares, e.g.
+    /// `?userId=` or `?order_id=`. Carries the second BOLA shape: an object
+    /// reference in the query string rather than the path.
+    pub id_query_param: Option<String>,
 }
 
 impl ApiEndpoint {
@@ -38,6 +42,36 @@ impl ApiEndpoint {
         let end = self.path[start..].find('}')? + start;
         Some(&self.path[start + 1..end])
     }
+}
+
+/// A parameter name that denotes an object reference: `id`, `*_id`, or a
+/// camelCase `*Id` (e.g. `userId`). Deliberately strict so ordinary words that
+/// merely end in "id" (`valid`, `paid`, `grid`) are not treated as references.
+fn looks_like_id(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "id" || lower.ends_with("_id") || name.ends_with("Id")
+}
+
+/// First id-like query parameter declared on the operation, then on the shared
+/// path item. Tolerant: `$ref`s and malformed entries are skipped.
+fn id_query_param(item: &Value, op: &Value) -> Option<String> {
+    for src in [op.get("parameters"), item.get("parameters")] {
+        let Some(arr) = src.and_then(|p| p.as_array()) else {
+            continue;
+        };
+        for p in arr {
+            let Some(o) = p.as_object() else { continue };
+            if o.get("in").and_then(|v| v.as_str()) != Some("query") {
+                continue;
+            }
+            if let Some(name) = o.get("name").and_then(|v| v.as_str())
+                && looks_like_id(name)
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// A caller identity for authorization testing: a label and the credential
@@ -91,6 +125,7 @@ pub fn parse_openapi(doc: &Value) -> Vec<ApiEndpoint> {
                 method: m,
                 path: path.clone(),
                 secured: op_secured,
+                id_query_param: id_query_param(item, op),
             });
         }
     }
@@ -222,6 +257,16 @@ pub async fn run_api_pentest<P: ActiveProbe>(
         {
             out.push(f);
         }
+
+        // 2b) BOLA in a query parameter (?userId=…) rather than the path. Only
+        //     for operations with no path id, so there is no template to fill.
+        if ep.id_param().is_none()
+            && identities.len() >= 2
+            && let Some(param) = ep.id_query_param.as_deref()
+            && let Some(f) = bola_query_probe(probe, base_url, ep, param, identities).await?
+        {
+            out.push(f);
+        }
     }
 
     // 3) Missing rate limiting: probe the first secured GET as the first
@@ -295,6 +340,59 @@ async fn bola_probe<P: ActiveProbe>(
     Ok(None)
 }
 
+/// BOLA where the object reference is a query parameter (`?userId=<victim id>`)
+/// rather than a path segment. Same proof model as `bola_probe`: a 2xx from the
+/// attacker's token against the victim's own id is a real cross-identity read.
+async fn bola_query_probe<P: ActiveProbe>(
+    probe: &P,
+    base_url: &str,
+    ep: &ApiEndpoint,
+    param: &str,
+    identities: &[Identity],
+) -> Result<Option<Finding>, DastError> {
+    for attacker in identities {
+        for victim in identities {
+            if attacker.label == victim.label {
+                continue;
+            }
+            for vid in &victim.owned_ids {
+                let url = format!("{}?{}={}", join(base_url, &ep.path), param, vid);
+                let resp = probe.send(&req_as(attacker, &url)).await?;
+                if is_2xx(resp.status) {
+                    return Ok(Some(
+                        Finding::new(
+                            fp(
+                                "bola-query",
+                                base_url,
+                                &format!("{} {}?{}", ep.method, ep.path, param),
+                            ),
+                            format!(
+                                "bola: {} read {}'s object via {}?{}=",
+                                attacker.label, victim.label, ep.path, param
+                            ),
+                            "api-authz",
+                            PoE::Proven,
+                            Severity::Critical,
+                        )
+                        .with_detail(evidence(
+                            &ep.method,
+                            &url,
+                            &resp,
+                            &format!(
+                                "Identity '{}' successfully read object id '{}' (belonging to \
+                                 identity '{}') by passing it as the '{}' query parameter. The \
+                                 endpoint does not enforce object-level ownership (BOLA / IDOR).",
+                                attacker.label, vid, victim.label, param
+                            ),
+                        )),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 async fn rate_limit_probe<P: ActiveProbe>(
     probe: &P,
     base_url: &str,
@@ -344,7 +442,15 @@ mod tests {
             "paths": {
                 "/public/health": { "get": { "security": [] } },
                 "/users/{id}": { "get": {} },
-                "/orders": { "get": {} }
+                "/orders": { "get": {} },
+                "/invoice": {
+                    "get": {
+                        "parameters": [
+                            { "name": "page", "in": "query" },
+                            { "name": "invoiceId", "in": "query" }
+                        ]
+                    }
+                }
             }
         })
     }
@@ -426,6 +532,84 @@ mod tests {
             .expect("a BOLA finding");
         assert_eq!(bola.poe, PoE::Proven);
         assert_eq!(bola.severity, Severity::Critical);
+    }
+
+    #[test]
+    fn parse_picks_the_id_like_query_param() {
+        let eps = parse_openapi(&spec());
+        let inv = eps.iter().find(|e| e.path == "/invoice").unwrap();
+        assert_eq!(inv.id_query_param.as_deref(), Some("invoiceId"));
+        // Path-param and no-param endpoints carry no query id.
+        let users = eps.iter().find(|e| e.path == "/users/{id}").unwrap();
+        assert!(users.id_query_param.is_none());
+    }
+
+    #[test]
+    fn looks_like_id_is_strict() {
+        assert!(looks_like_id("id"));
+        assert!(looks_like_id("user_id"));
+        assert!(looks_like_id("userId"));
+        assert!(!looks_like_id("valid"));
+        assert!(!looks_like_id("paid"));
+        assert!(!looks_like_id("page"));
+    }
+
+    #[tokio::test]
+    async fn query_param_bola_is_proven_on_cross_identity_read() {
+        // alice's token reads bob's invoice "b-7" via ?invoiceId=b-7 → 200.
+        let idents = vec![
+            Identity {
+                label: "alice".into(),
+                auth_header: "Authorization".into(),
+                auth_value: "Bearer alice".into(),
+                owned_ids: vec!["a-1".into()],
+            },
+            Identity {
+                label: "bob".into(),
+                auth_header: "Authorization".into(),
+                auth_value: "Bearer bob".into(),
+                owned_ids: vec!["b-7".into()],
+            },
+        ];
+        let m = Mock(vec![
+            ("invoiceId=b-7", "Bearer", 200),
+            ("invoiceId=a-1", "Bearer", 200),
+        ]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)
+            .await
+            .unwrap();
+        let bola = f
+            .iter()
+            .find(|x| x.title.contains("via /invoice?invoiceId="))
+            .expect("a query-param BOLA finding");
+        assert_eq!(bola.poe, PoE::Proven);
+        assert_eq!(bola.severity, Severity::Critical);
+    }
+
+    #[tokio::test]
+    async fn query_param_bola_silent_when_ownership_enforced() {
+        // The endpoint rejects the cross-identity read (403) → no finding.
+        let idents = vec![
+            Identity {
+                label: "alice".into(),
+                auth_header: "Authorization".into(),
+                auth_value: "Bearer alice".into(),
+                owned_ids: vec!["a-1".into()],
+            },
+            Identity {
+                label: "bob".into(),
+                auth_header: "Authorization".into(),
+                auth_value: "Bearer bob".into(),
+                owned_ids: vec!["b-7".into()],
+            },
+        ];
+        // Only each identity's own id returns 200; the cross reads fall through
+        // to the Mock default (401).
+        let m = Mock(vec![]);
+        let f = run_api_pentest(&m, "https://api.example", &spec(), &idents, &NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().all(|x| !x.title.contains("invoiceId")));
     }
 
     #[tokio::test]
