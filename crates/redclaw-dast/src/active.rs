@@ -37,7 +37,8 @@ pub struct ProbeRequest {
 }
 
 impl ProbeRequest {
-    fn get(url: impl Into<String>) -> Self {
+    /// A GET request with no headers or body, following redirects.
+    pub fn get(url: impl Into<String>) -> Self {
         ProbeRequest {
             method: "GET".into(),
             url: url.into(),
