@@ -10,9 +10,9 @@ inputs:
     required: false
     default: "."
   fail-on:
-    description: "Fail the build on a finding at or above this severity: none | low | medium | high | critical."
+    description: "Fail the build on a finding at or above this severity: none | low | medium | high | critical. Scan findings are capped at medium, so high and critical never fail the build."
     required: false
-    default: "high"
+    default: "medium"
   ref:
     description: "RedClaw version to run — a git tag or branch of 1clawAI/redclaw. Pin to a tag for reproducible CI."
     required: false

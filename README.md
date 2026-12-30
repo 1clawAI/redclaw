@@ -114,8 +114,11 @@ finding at or above that severity is present (`none`, the default, never changes
 the exit code — adding the flag breaks nothing).
 
 ```sh
-redclaw scan . --fail-on high      # fail the build on High or Critical
+redclaw scan . --fail-on medium    # fail the build on Medium or above
 ```
+
+`scan` never executes the code it reads, so its findings are capped at Medium.
+`--fail-on high` and `--fail-on critical` therefore never trip.
 
 A composite GitHub Action ships in this repo:
 
@@ -131,11 +134,11 @@ jobs:
       - uses: 1clawAI/redclaw@v0.1.0   # pin to a tag for reproducible CI
         with:
           path: .
-          fail-on: high
+          fail-on: medium
 ```
 
 Inputs: `path` (default `.`), `fail-on` (`none|low|medium|high|critical`, default
-`high`), `ref` (the RedClaw version to run, default `main`), `format`
+`medium`), `ref` (the RedClaw version to run, default `main`), `format`
 (`md|json`, default `md`). For a managed, hosted run with triage and history,
 see the hosted service at the bottom of this file.
 
