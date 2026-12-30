@@ -58,7 +58,13 @@ The frozen scope is consulted at four points, not one:
 1. **Planner** — advisory; the planner is told the scope but is not the control.
 2. **Tool gate** — `check_tool(argv)` before any command/tool runs.
 3. **Egress proxy** — `check_egress` / `check_dns` before any network connection,
-   enforced at the network layer by [`redclaw-egress`](crates/redclaw-egress).
+   enforced at the network layer by [`redclaw-egress`](crates/redclaw-egress). The
+   name gate is not the whole control: after a name passes, the proxy resolves it
+   once, refuses the tunnel if any resolved address is link-local or the cloud
+   metadata endpoint (169.254.169.254 — an in-scope name pointing there is an
+   attempt to steal the runner's own identity token, not a reachable target), and
+   dials the **vetted address directly** so the name is never re-resolved to a
+   different IP between the check and the dial (no DNS-rebinding window).
 4. **Target gate** — `check_target(host)` before a target is attacked.
 
 A single bypassed check is not enough to escape scope; the target a worker
