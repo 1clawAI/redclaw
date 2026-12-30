@@ -981,9 +981,24 @@ async fn run_dast(
                 .and_then(|a| a.identities.first())
                 .map(|i| vec![(i.auth_header.clone(), i.auth_value.clone())])
                 .unwrap_or_default();
+            // Opt-in crawl: expand the target set with same-origin links before
+            // injecting. Off by default, so the footprint stays exactly the
+            // declared targets; the crawl can never leave a seed's origin.
+            let inj_targets: Vec<String> = if dp.crawl {
+                let t = redclaw_dast::active::crawl_targets(&aprobe, &dp.targets, 50, 2)
+                    .await
+                    .context("crawling for additional targets")?;
+                progress.emit(&step(
+                    "dast: crawl complete".into(),
+                    Some(format!("targets: {}", t.len())),
+                ));
+                t
+            } else {
+                dp.targets.clone()
+            };
             let mut inj = redclaw_dast::active::run_active_injection(
                 &aprobe,
-                &dp.targets,
+                &inj_targets,
                 &active_auth,
                 &Prog(progress),
             )
@@ -1300,6 +1315,13 @@ pub struct DastPlan {
     #[serde(default)]
     #[cfg_attr(not(feature = "http-target"), allow(dead_code))]
     pub identity: Option<IdentityPlanInput>,
+    /// Opt in to crawling: discover same-origin links from each seed page and
+    /// fold them into the active-injection target set, bounded by page and depth
+    /// caps. Off by default, so a scan's footprint stays exactly the declared
+    /// targets unless asked. Requires `active`.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "http-target"), allow(dead_code))]
+    pub crawl: bool,
 }
 
 /// Identity-pentest plan from the engagement scope. All fields optional so an
