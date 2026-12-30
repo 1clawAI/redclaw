@@ -28,6 +28,27 @@ behind a safety spine built to be hard to bypass, not merely polite about scope
 
 <p align="center"><sub><code>cargo run -p redclaw-cli -- demo</code> — end to end, fully local, no network and no API key.</sub></p>
 
+## How RedClaw compares
+
+The two closest open-source autonomous pentesters are
+[ARTEX](https://github.com/BaaRai/ARTEX) and
+[OpenHack](https://github.com/openhackai/OpenHack). Both are strong. Neither
+attacks the AI agent itself, and neither ships a safe-by-construction hosted
+service. Full methodology and honest notes: [`COMPARISON.md`](COMPARISON.md).
+
+| | **RedClaw** | **ARTEX** | **OpenHack** |
+|---|---|---|---|
+| License | AGPL-3.0 engine + proprietary hosted service | AGPL-3.0 | AGPL-3.0 (MIT through v2.0.0) |
+| Form | CLI + self-host + hosted multi-tenant service | Self-hosted server + web UI | Local CLI + browser dashboard |
+| Classic pentest (network / web / host) | Baseline — SAST + web/API DAST + network scan (deepening) | Yes | Yes |
+| **Attacks AI agents** | **Yes — 8 techniques** over MCP-stdio & HTTP | No | No |
+| Proof model | **PoE 0–3**, severity capped by proof; replayable evidence (record/replay MITM) | Report | Report |
+| Safe against a live target | **Signed deny-by-default scope, egress-as-network-control, sandboxed workers, injected-output boundary, hard limits** | Operator discipline | Operator discipline |
+| Hosted offering | **Yes** (approvals, spend caps, inspection via Shroud) | No | No |
+| Reproducible benchmark | **Yes — `redclaw-bench`, in-repo, runnable** (agent-red corpus) | Pentest benchmark (reported) | Pentest benchmark (reported) |
+
+<sub>Rows reflect each project's public README at the time of writing; corrections welcome via PR. Keep this table in sync with [`COMPARISON.md`](COMPARISON.md) as capabilities change.</sub>
+
 ## Quickstart
 
 ```sh
