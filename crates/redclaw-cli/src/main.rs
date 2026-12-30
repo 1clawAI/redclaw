@@ -11,6 +11,7 @@ mod demo;
 mod engage;
 #[cfg(feature = "net-target")]
 mod net_probe;
+mod osv;
 mod venice;
 
 use anyhow::{Context, Result};

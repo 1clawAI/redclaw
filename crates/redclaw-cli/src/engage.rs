@@ -860,6 +860,53 @@ async fn run_dast(
             findings.len()
         )),
     ));
+
+    // Known-CVE correlation (best-effort): match advertised versions — server
+    // banners and client-side library URLs — against OSV.dev at scan time. One
+    // read-only GET per target; a lookup failure never fails the scan.
+    if let Ok(osv) = crate::osv::OsvLookup::new() {
+        let cve_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .user_agent("redclaw-dast")
+            .default_headers(attribution_headers(engagement_id))
+            .build()
+            .context("building the version-enrichment client")?;
+        let mut cve_count = 0usize;
+        for target in &dp.targets {
+            let Ok(resp) = cve_client.get(target).send().await else {
+                continue;
+            };
+            let status = resp.status().as_u16();
+            let headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            let body = resp.text().await.unwrap_or_default();
+            let info = redclaw_dast::ResponseInfo {
+                status,
+                headers,
+                tls: None,
+            };
+            let mut software = redclaw_dast::detected_software(&info);
+            software.extend(redclaw_dast::detected_js_libraries(&body));
+            if software.is_empty() {
+                continue;
+            }
+            if let Ok(mut cves) = redclaw_dast::enrich_software(&osv, target, &software).await {
+                cve_count += cves.len();
+                findings.append(&mut cves);
+            }
+        }
+        if cve_count > 0 {
+            progress.emit(&step(
+                "dast: known-CVE correlation complete".into(),
+                Some(format!("findings: {cve_count}")),
+            ));
+        }
+    }
+
     // Active probing (nuclei), best-effort. Targets are already ROE-scope
     // checked upstream; the runner's network also refuses private ranges.
     let mut active = run_nuclei_active(&dp.targets, progress).await;
