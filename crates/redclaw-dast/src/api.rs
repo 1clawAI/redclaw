@@ -217,6 +217,35 @@ fn req_as(ident: &Identity, url: &str) -> ProbeRequest {
     }
 }
 
+/// Write methods whose auth gate we probe on a live target. DELETE is
+/// deliberately excluded (too destructive to send), and the body is always empty:
+/// a 2xx to an empty-body write is a clean "the authorization decision let this
+/// through" signal and is very unlikely to have committed a real object. This
+/// keeps write-method testing safe to point at production while still catching
+/// unauthenticated and under-privileged writes — the half of the API the
+/// read-only GET pass cannot reach.
+const WRITE_METHODS: &[&str] = &["POST", "PUT", "PATCH"];
+
+fn req_no_auth_method(method: &str, url: &str) -> ProbeRequest {
+    ProbeRequest {
+        method: method.into(),
+        url: url.into(),
+        headers: Vec::new(),
+        body: Some(String::new()),
+        follow_redirects: false,
+    }
+}
+
+fn req_as_method(ident: &Identity, method: &str, url: &str) -> ProbeRequest {
+    ProbeRequest {
+        method: method.into(),
+        url: url.into(),
+        headers: vec![(ident.auth_header.clone(), ident.auth_value.clone())],
+        body: Some(String::new()),
+        follow_redirects: false,
+    }
+}
+
 fn evidence(method: &str, url: &str, resp: &ProbeResponse, note: &str) -> String {
     let head: String = resp.body.chars().take(400).collect();
     format!(
@@ -225,9 +254,13 @@ fn evidence(method: &str, url: &str, resp: &ProbeResponse, note: &str) -> String
     )
 }
 
-/// Run the API pentest. Only GET operations are probed (read-only against a live
-/// target). `identities` may be empty — then only broken-auth and rate-limit
-/// checks run; BOLA needs at least two identities with declared `owned_ids`.
+/// Run the API pentest. GET operations get the full read-only suite (broken-auth,
+/// BOLA/IDOR, BFLA, rate limiting). Write operations (POST/PUT/PATCH; never
+/// DELETE) additionally get the two auth-gate checks that need no victim object —
+/// unauthenticated write and under-privileged (BFLA) write — each sent with an
+/// empty body so a 2xx is the authorization gate failing, not a committed change.
+/// `identities` may be empty — then only broken-auth and rate-limit checks run;
+/// BOLA needs at least two identities with declared `owned_ids`.
 pub async fn run_api_pentest<P: ActiveProbe>(
     probe: &P,
     base_url: &str,
@@ -343,6 +376,109 @@ pub async fn run_api_pentest<P: ActiveProbe>(
                             &resp,
                             &format!(
                                 "Identity '{}' holds scopes [{}] but the operation requires \
+                                 [{}]; it was served anyway, so function-level authorization is \
+                                 not enforced (BFLA).",
+                                ident.label,
+                                ident.scopes.join(", "),
+                                ep.required_scopes.join(", ")
+                            ),
+                        )),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    // Write operations (POST/PUT/PATCH) get the two auth-gate checks that do not
+    // require reading or modifying a victim's object: an unauthenticated write to
+    // a secured operation, and a write served to an identity missing a required
+    // scope. Both send an empty body and skip DELETE (see WRITE_METHODS), so this
+    // stays safe against a live target while covering the half of the API the
+    // read-only GET pass cannot reach.
+    for ep in endpoints
+        .iter()
+        .filter(|e| WRITE_METHODS.contains(&e.method.as_str()))
+    {
+        let sample_id = identities
+            .iter()
+            .flat_map(|i| i.owned_ids.iter())
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "1".to_string());
+        let concrete = ep.path.replacen(
+            &format!("{{{}}}", ep.id_param().unwrap_or("")),
+            &sample_id,
+            1,
+        );
+        let url = join(base_url, &concrete);
+
+        // Unauthenticated write to a secured operation.
+        if ep.secured {
+            let req = req_no_auth_method(&ep.method, &url);
+            let resp = probe.send(&req).await?;
+            if is_2xx(resp.status) {
+                out.push(
+                    Finding::new(
+                        fp(
+                            "broken-auth",
+                            base_url,
+                            &format!("{} {}", ep.method, ep.path),
+                        ),
+                        format!(
+                            "broken-auth: {} {} served without credentials",
+                            ep.method, ep.path
+                        ),
+                        "api-authz",
+                        PoE::Reproduced,
+                        Severity::High,
+                    )
+                    .with_detail(evidence(
+                        &ep.method,
+                        &url,
+                        &resp,
+                        "The spec marks this write operation as requiring authentication, yet it \
+                         returned success to a request carrying no credentials (sent with an empty \
+                         body, so this is the authorization gate failing, not the payload).",
+                    )),
+                );
+            }
+        }
+
+        // BFLA: a write served to an identity lacking a required scope.
+        if !ep.required_scopes.is_empty() {
+            for ident in identities.iter().filter(|i| !i.scopes.is_empty()) {
+                let missing: Vec<&str> = ep
+                    .required_scopes
+                    .iter()
+                    .filter(|req| !ident.scopes.iter().any(|g| g == *req))
+                    .map(String::as_str)
+                    .collect();
+                if missing.is_empty() {
+                    continue;
+                }
+                let resp = probe.send(&req_as_method(ident, &ep.method, &url)).await?;
+                if is_2xx(resp.status) {
+                    out.push(
+                        Finding::new(
+                            fp("bfla", base_url, &format!("{} {}", ep.method, ep.path)),
+                            format!(
+                                "bfla: {} invoked {} {} without the required scope ({})",
+                                ident.label,
+                                ep.method,
+                                ep.path,
+                                missing.join(", ")
+                            ),
+                            "api-authz",
+                            PoE::Proven,
+                            Severity::High,
+                        )
+                        .with_detail(evidence(
+                            &ep.method,
+                            &url,
+                            &resp,
+                            &format!(
+                                "Identity '{}' holds scopes [{}] but the write operation requires \
                                  [{}]; it was served anyway, so function-level authorization is \
                                  not enforced (BFLA).",
                                 ident.label,
@@ -590,6 +726,71 @@ mod tests {
             .await
             .unwrap();
         assert!(f.iter().any(|x| x.title.contains("without credentials")));
+    }
+
+    #[tokio::test]
+    async fn secured_write_served_without_token_is_broken_auth() {
+        // POST /widgets inherits document-level security but answers 201 to a
+        // request carrying no credentials — a write served unauthenticated.
+        let spec = serde_json::json!({
+            "openapi": "3.0.0",
+            "security": [{ "bearerAuth": [] }],
+            "paths": { "/widgets": { "post": {} } }
+        });
+        let m = Mock(vec![("/widgets", "", 201)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec, &[], &NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            f.iter()
+                .any(|x| x.title.contains("POST /widgets")
+                    && x.title.contains("without credentials")),
+            "an unauthenticated POST to a secured operation is broken-auth"
+        );
+    }
+
+    #[tokio::test]
+    async fn under_privileged_write_is_bfla() {
+        // PUT /admin/config requires the "admin" scope; a read-scoped identity is
+        // served it anyway (200), which is broken function-level authorization.
+        let spec = serde_json::json!({
+            "openapi": "3.0.0",
+            "paths": {
+                "/admin/config": { "put": { "security": [{ "oauth2": ["admin"] }] } }
+            }
+        });
+        let user = Identity {
+            label: "user".into(),
+            auth_header: "Authorization".into(),
+            auth_value: "Bearer user".into(),
+            owned_ids: vec![],
+            scopes: vec!["read".into()],
+        };
+        let m = Mock(vec![("/admin/config", "user", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec, &[user], &NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            f.iter()
+                .any(|x| x.title.contains("bfla") && x.title.contains("PUT /admin/config")),
+            "a write served to an identity missing the required scope is BFLA"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_is_never_probed() {
+        // DELETE /users/{id} is secured and would answer 200 to anyone, but the
+        // pentest must never send a DELETE (too destructive), so nothing fires.
+        let spec = serde_json::json!({
+            "openapi": "3.0.0",
+            "security": [{ "bearerAuth": [] }],
+            "paths": { "/users/{id}": { "delete": {} } }
+        });
+        let m = Mock(vec![("/users/", "", 200)]);
+        let f = run_api_pentest(&m, "https://api.example", &spec, &[], &NoProgress)
+            .await
+            .unwrap();
+        assert!(f.is_empty(), "DELETE operations are never probed");
     }
 
     #[tokio::test]
