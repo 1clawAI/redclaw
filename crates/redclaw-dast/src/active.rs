@@ -95,6 +95,11 @@ const XSS_MARKER: &str = "rcx9z1injq";
 /// `Access-Control-Allow-Origin`.
 const CORS_PROBE_ORIGIN: &str = "https://redclaw-cors-probe.example";
 
+/// An off-origin host no legitimate deployment would generate. Used to see
+/// whether the app trusts an attacker-supplied `X-Forwarded-Host` for URL
+/// generation (host-header injection).
+const HOST_HEADER_PROBE: &str = "redclaw-hhi-probe.example";
+
 /// Database error signatures. Kept specific to real engine messages so an
 /// ordinary page that merely contains the word "error" is not flagged.
 const SQL_ERRORS: &[&str] = &[
@@ -255,6 +260,10 @@ pub async fn run_active_injection<P: ActiveProbe>(
         // CORS is a per-target check: it rides a request header, not a query
         // parameter, so run it once per target like traversal.
         if let Some(f) = cors_probe(probe, url).await? {
+            out.push(f);
+        }
+        // Host-header injection also rides a request header, once per target.
+        if let Some(f) = host_header_probe(probe, url).await? {
             out.push(f);
         }
         for (idx, (name, _)) in pairs.iter().enumerate() {
@@ -526,6 +535,68 @@ async fn cors_probe<P: ActiveProbe>(probe: &P, url: &str) -> Result<Option<Findi
     Ok(None)
 }
 
+/// Host-header injection (web-cache / password-reset poisoning): the request sets
+/// `X-Forwarded-Host` to an attacker host; if the app reflects it into a redirect
+/// `Location` or an absolute URL in the body, it trusts that header for URL
+/// generation. Read-only, one request per target.
+async fn host_header_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+) -> Result<Option<Finding>, DastError> {
+    let mut req = ProbeRequest::get(url);
+    // We want to observe the raw redirect target, not follow it.
+    req.follow_redirects = false;
+    req.headers.push((
+        "X-Forwarded-Host".to_string(),
+        HOST_HEADER_PROBE.to_string(),
+    ));
+    let resp = probe.send(&req).await?;
+
+    // Strongest signal: a redirect Location pointing at the injected host.
+    if resp
+        .header("location")
+        .is_some_and(|l| l.contains(HOST_HEADER_PROBE))
+    {
+        return Ok(Some(
+            Finding::new(
+                fp("host-header-injection", url, "X-Forwarded-Host"),
+                "host-header-injection: X-Forwarded-Host reflected into the redirect Location"
+                    .to_string(),
+                "web-misconfig",
+                PoE::Reproduced,
+                Severity::High,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                "The server built the redirect target from the attacker-supplied X-Forwarded-Host. \
+                 An attacker can poison password-reset links and cache entries to point at a host \
+                 they control.",
+            )),
+        ));
+    }
+    // Weaker: the injected host appears as an absolute URL in the body.
+    if resp.body.contains(&format!("//{HOST_HEADER_PROBE}")) {
+        return Ok(Some(
+            Finding::new(
+                fp("host-header-injection", url, "X-Forwarded-Host"),
+                "host-header-injection: X-Forwarded-Host reflected into an absolute URL".to_string(),
+                "web-misconfig",
+                PoE::Reproduced,
+                Severity::Medium,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                "The server echoed the attacker-supplied X-Forwarded-Host into an absolute URL in \
+                 the response body. If this response is cacheable, an attacker can poison the cache \
+                 to serve links or assets pointing at a host they control.",
+            )),
+        ));
+    }
+    Ok(None)
+}
+
 async fn redirect_probe<P: ActiveProbe>(
     probe: &P,
     url: &str,
@@ -629,6 +700,44 @@ mod tests {
         assert_eq!(f[0].category, "web-injection");
         assert_eq!(f[0].poe, PoE::Reproduced);
         assert!(f[0].title.contains("SQL error"));
+    }
+
+    #[tokio::test]
+    async fn host_header_reflected_in_location_is_flagged() {
+        // A target with no query params, so only the per-target probes run. The
+        // response redirects to the injected X-Forwarded-Host.
+        let m = Mock::new(vec![(
+            "t.example",
+            ProbeResponse {
+                status: 302,
+                headers: vec![(
+                    "location".into(),
+                    "https://redclaw-hhi-probe.example/login".into(),
+                )],
+                body: String::new(),
+            },
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            f.iter()
+                .any(|x| x.title.contains("host-header-injection") && x.title.contains("Location")),
+            "a redirect Location built from X-Forwarded-Host is host-header injection"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_header_not_flagged_without_reflection() {
+        // Default mock: 200 "ok", no Location, no marker → nothing fires.
+        let m = Mock::new(vec![]);
+        let f = run_active_injection(&m, &["https://t.example/".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            !f.iter().any(|x| x.title.contains("host-header-injection")),
+            "no reflection, no finding"
+        );
     }
 
     #[tokio::test]

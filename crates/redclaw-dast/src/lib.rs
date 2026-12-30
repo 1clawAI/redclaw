@@ -127,6 +127,25 @@ fn finding(check: &str, url: &str, title: String, detail: String) -> Finding {
     .with_detail(detail)
 }
 
+/// Does the named CSP directive carry a wildcard (`*`) or bare `http:` source —
+/// i.e. "any origin may serve script"? `csp_lower` is the whole policy, already
+/// lower-cased. Matches the directive exactly (so `script-src-elem` does not
+/// satisfy a query for `script-src`).
+fn csp_source_is_wildcard(csp_lower: &str, directive: &str) -> bool {
+    for part in csp_lower.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix(directive) {
+            // The directive name must be followed by a space (its sources) and
+            // not be a longer directive that merely shares this prefix.
+            if !rest.is_empty() && !rest.starts_with(' ') {
+                continue;
+            }
+            return rest.split_whitespace().any(|t| t == "*" || t == "http:");
+        }
+    }
+    false
+}
+
 /// Analyze one response passively and return findings. Pure and synchronous, so
 /// it is fully unit-testable without a network.
 pub fn analyze(url: &str, info: &ResponseInfo) -> Vec<Finding> {
@@ -196,6 +215,32 @@ pub fn analyze(url: &str, info: &ResponseInfo) -> Vec<Finding> {
             "No clickjacking protection".into(),
             "Neither X-Frame-Options nor a CSP frame-ancestors directive is set; the page can be framed by any site.".into(),
         ));
+    }
+
+    // A present CSP can still be toothless: `unsafe-inline` re-enables the inline
+    // script CSP exists to stop, and a wildcard/`http:` script source lets any
+    // origin serve executable code. Flag the specific weakness, not mere presence
+    // (the missing-CSP case is already covered above).
+    if !csp.is_empty() {
+        let lc = csp.to_ascii_lowercase();
+        let mut weak = Vec::new();
+        if lc.contains("unsafe-inline") {
+            weak.push("'unsafe-inline' allows inline script");
+        }
+        if csp_source_is_wildcard(&lc, "script-src") || csp_source_is_wildcard(&lc, "default-src") {
+            weak.push("a wildcard or http: script source lets any origin serve script");
+        }
+        if !weak.is_empty() {
+            out.push(finding(
+                "weak-csp",
+                url,
+                "Weak Content-Security-Policy".into(),
+                format!(
+                    "A CSP is set but not restrictive: {}. An attacker who can inject markup can still run script.",
+                    weak.join("; ")
+                ),
+            ));
+        }
     }
 
     // Version disclosure.
@@ -615,6 +660,43 @@ mod tests {
         assert!(titles.iter().any(|t| t.contains("clickjacking")));
         // Passive => every finding is Low.
         assert!(f.iter().all(|x| x.severity == Severity::Low));
+    }
+
+    #[test]
+    fn weak_csp_flagged_for_unsafe_inline_not_for_a_strict_policy() {
+        let weak = resp(&[(
+            "content-security-policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'",
+        )]);
+        assert!(
+            analyze("https://x.example/", &weak)
+                .iter()
+                .any(|x| x.title.contains("Weak Content-Security-Policy")),
+            "'unsafe-inline' is a weak CSP"
+        );
+        let strict = resp(&[(
+            "content-security-policy",
+            "default-src 'self'; script-src 'self'",
+        )]);
+        assert!(
+            !analyze("https://x.example/", &strict)
+                .iter()
+                .any(|x| x.title.contains("Weak Content-Security-Policy")),
+            "a strict policy is not flagged weak"
+        );
+    }
+
+    #[test]
+    fn weak_csp_flagged_for_a_wildcard_script_source() {
+        // A bare `*` source; `script-src-elem` must not satisfy the `script-src`
+        // query, so the directive match is exact.
+        let w = resp(&[("content-security-policy", "script-src * 'self'")]);
+        assert!(
+            analyze("https://x.example/", &w)
+                .iter()
+                .any(|x| x.title.contains("Weak Content-Security-Policy"))
+        );
+        assert!(!csp_source_is_wildcard("script-src-elem *", "script-src"));
     }
 
     #[test]
