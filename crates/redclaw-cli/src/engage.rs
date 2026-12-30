@@ -972,10 +972,23 @@ async fn run_dast(
                 .context("building the active web probe client")?,
         };
         if dp.active {
-            let mut inj =
-                redclaw_dast::active::run_active_injection(&aprobe, &dp.targets, &Prog(progress))
-                    .await
-                    .context("running active web injection")?;
+            // If the engagement declares API identities, reuse the first one's
+            // credential so the active web probes can reach pages behind
+            // authentication too; with no identity this stays unauthenticated.
+            let active_auth: Vec<(String, String)> = dp
+                .api
+                .as_ref()
+                .and_then(|a| a.identities.first())
+                .map(|i| vec![(i.auth_header.clone(), i.auth_value.clone())])
+                .unwrap_or_default();
+            let mut inj = redclaw_dast::active::run_active_injection(
+                &aprobe,
+                &dp.targets,
+                &active_auth,
+                &Prog(progress),
+            )
+            .await
+            .context("running active web injection")?;
             progress.emit(&step(
                 "dast: active injection complete".into(),
                 Some(format!("findings: {}", inj.len())),
@@ -2065,6 +2078,7 @@ mod active_integration {
         let findings = redclaw_dast::active::run_active_injection(
             &probe(),
             &[target],
+            &[],
             &redclaw_dast::NoProgress,
         )
         .await
