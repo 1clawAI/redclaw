@@ -277,6 +277,110 @@ pub fn analyze(url: &str, info: &ResponseInfo) -> Vec<Finding> {
     out
 }
 
+/// Software a response advertised in a banner header, with its version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedSoftware {
+    /// Lower-cased product name, e.g. "nginx".
+    pub name: String,
+    /// Version string, e.g. "1.18.0".
+    pub version: String,
+    /// The header it came from, e.g. "server" or "x-powered-by".
+    pub source_header: String,
+}
+
+/// A known vulnerability a lookup returned for a detected version.
+#[derive(Clone, Debug)]
+pub struct KnownVuln {
+    /// Preferred identifier — a CVE id where the advisory has one, else the OSV id.
+    pub id: String,
+    /// One-line summary of the advisory.
+    pub summary: String,
+    /// Severity from the advisory; the finding caps it by its proof-of-exploit.
+    pub severity: Severity,
+}
+
+/// A known-vulnerability lookup the CLI implements (OSV.dev at scan time). The
+/// engine core carries no HTTP stack, so this mirrors [`WebProbe`].
+pub trait VulnLookup {
+    #[allow(async_fn_in_trait)]
+    async fn lookup(&self, sw: &DetectedSoftware) -> Result<Vec<KnownVuln>, DastError>;
+}
+
+/// Parse advertised software+version from a response's banner headers. A token
+/// is taken only when it carries a dotted version, so a bare product name is
+/// ignored: `Apache/2.4.41 (Ubuntu) PHP/8.1.2` yields apache 2.4.41 and php 8.1.2.
+pub fn detected_software(info: &ResponseInfo) -> Vec<DetectedSoftware> {
+    let mut out: Vec<DetectedSoftware> = Vec::new();
+    for header in ["server", "x-powered-by"] {
+        for raw in info.headers_all(header) {
+            for token in raw.split_whitespace() {
+                let Some((name, ver)) = token.split_once('/') else {
+                    continue;
+                };
+                let name = name.trim().to_ascii_lowercase();
+                let ver = ver.trim();
+                // A real version: starts with a digit and carries a dot.
+                if name.is_empty()
+                    || !ver.starts_with(|c: char| c.is_ascii_digit())
+                    || !ver.contains('.')
+                {
+                    continue;
+                }
+                // Keep only the leading numeric/dot version, dropping a build or
+                // distro suffix ("1.18.0-ubuntu" -> "1.18.0").
+                let version: String = ver
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                let sw = DetectedSoftware {
+                    name,
+                    version,
+                    source_header: header.to_string(),
+                };
+                if !out.contains(&sw) {
+                    out.push(sw);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Query the lookup for each advertised software version and emit a finding per
+/// known CVE. A version banner can be spoofed or carry a back-ported fix, so
+/// these are [`PoE::Inspected`] (capped at Medium), not proven-exploitable.
+pub async fn enrich_with_known_cves<L: VulnLookup>(
+    lookup: &L,
+    url: &str,
+    info: &ResponseInfo,
+) -> Result<Vec<Finding>, DastError> {
+    let mut out = Vec::new();
+    for sw in detected_software(info) {
+        for v in lookup.lookup(&sw).await? {
+            out.push(
+                Finding::new(
+                    fp(&format!("known-cve:{}", v.id), url),
+                    format!("{} {} is affected by {}", sw.name, sw.version, v.id),
+                    "vuln-known-cve",
+                    PoE::Inspected,
+                    v.severity,
+                )
+                .with_detail(format!(
+                    "The {} header advertises {} {}, which OSV lists as affected by {}: {}. \
+                     A banner can be spoofed or the fix back-ported, so confirm before relying \
+                     on it; if accurate, upgrade the component.",
+                    sw.source_header,
+                    sw.name,
+                    sw.version,
+                    v.id,
+                    clip(&v.summary, 200)
+                )),
+            );
+        }
+    }
+    Ok(out)
+}
+
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -487,6 +591,80 @@ mod tests {
         assert!(v.iter().any(|x| x.title.contains("server")));
         let bare = analyze("https://e.com", &resp(&[("server", "nginx")]));
         assert!(!bare.iter().any(|x| x.title.contains("server")));
+    }
+
+    #[test]
+    fn detected_software_parses_each_versioned_token() {
+        let sw = detected_software(&resp(&[
+            ("server", "Apache/2.4.41 (Ubuntu) PHP/8.1.2"),
+            ("x-powered-by", "Express"), // no version → ignored
+        ]));
+        assert!(sw.contains(&DetectedSoftware {
+            name: "apache".into(),
+            version: "2.4.41".into(),
+            source_header: "server".into(),
+        }));
+        assert!(sw.iter().any(|s| s.name == "php" && s.version == "8.1.2"));
+        assert!(sw.iter().all(|s| s.name != "express"));
+    }
+
+    #[test]
+    fn detected_software_strips_distro_and_build_suffix() {
+        let sw = detected_software(&resp(&[("server", "nginx/1.18.0-0ubuntu1.4")]));
+        assert_eq!(sw.len(), 1);
+        assert_eq!(sw[0].version, "1.18.0");
+    }
+
+    struct MockLookup(Vec<(&'static str, KnownVuln)>);
+    impl VulnLookup for MockLookup {
+        async fn lookup(&self, sw: &DetectedSoftware) -> Result<Vec<KnownVuln>, DastError> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|(n, _)| *n == sw.name)
+                .map(|(_, v)| v.clone())
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn enrich_emits_cve_finding_capped_at_medium() {
+        // The advisory is Critical, but a banner match is PoE::Inspected, so the
+        // finding is capped at Medium — honest about a spoofable signal.
+        let lookup = MockLookup(vec![(
+            "nginx",
+            KnownVuln {
+                id: "CVE-2021-23017".into(),
+                summary: "nginx resolver off-by-one".into(),
+                severity: Severity::Critical,
+            },
+        )]);
+        let f = enrich_with_known_cves(
+            &lookup,
+            "https://e.com",
+            &resp(&[("server", "nginx/1.18.0")]),
+        )
+        .await
+        .unwrap();
+        let c = f
+            .iter()
+            .find(|x| x.category == "vuln-known-cve")
+            .expect("cve finding");
+        assert!(c.title.contains("CVE-2021-23017"));
+        assert_eq!(c.severity, Severity::Medium);
+    }
+
+    #[tokio::test]
+    async fn enrich_with_no_advisory_is_empty() {
+        let lookup = MockLookup(vec![]);
+        let f = enrich_with_known_cves(
+            &lookup,
+            "https://e.com",
+            &resp(&[("server", "nginx/1.18.0")]),
+        )
+        .await
+        .unwrap();
+        assert!(f.is_empty());
     }
 
     #[test]
