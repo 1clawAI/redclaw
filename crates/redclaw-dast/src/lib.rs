@@ -354,9 +354,30 @@ pub async fn enrich_with_known_cves<L: VulnLookup>(
     url: &str,
     info: &ResponseInfo,
 ) -> Result<Vec<Finding>, DastError> {
+    enrich_software(lookup, url, &detected_software(info)).await
+}
+
+/// Query the lookup for each supplied software version and emit a finding per
+/// known CVE. Callers pass whatever they detected — banner versions, client-side
+/// library versions, or both. A version signal can be spoofed or carry a
+/// back-ported fix, so these are [`PoE::Inspected`] (capped at Medium).
+pub async fn enrich_software<L: VulnLookup>(
+    lookup: &L,
+    url: &str,
+    software: &[DetectedSoftware],
+) -> Result<Vec<Finding>, DastError> {
     let mut out = Vec::new();
-    for sw in detected_software(info) {
-        for v in lookup.lookup(&sw).await? {
+    for sw in software {
+        for v in lookup.lookup(sw).await? {
+            // Phrase the evidence by where the version came from.
+            let origin = if sw.source_header == "script-src" {
+                format!("A script on the page loads {} {}", sw.name, sw.version)
+            } else {
+                format!(
+                    "The {} header advertises {} {}",
+                    sw.source_header, sw.name, sw.version
+                )
+            };
             out.push(
                 Finding::new(
                     fp(&format!("known-cve:{}", v.id), url),
@@ -366,12 +387,9 @@ pub async fn enrich_with_known_cves<L: VulnLookup>(
                     v.severity,
                 )
                 .with_detail(format!(
-                    "The {} header advertises {} {}, which OSV lists as affected by {}: {}. \
-                     A banner can be spoofed or the fix back-ported, so confirm before relying \
-                     on it; if accurate, upgrade the component.",
-                    sw.source_header,
-                    sw.name,
-                    sw.version,
+                    "{origin}, which OSV lists as affected by {}: {}. The version signal can be \
+                     spoofed or the fix back-ported, so confirm before relying on it; if \
+                     accurate, upgrade the component.",
                     v.id,
                     clip(&v.summary, 200)
                 )),
@@ -379,6 +397,63 @@ pub async fn enrich_with_known_cves<L: VulnLookup>(
         }
     }
     Ok(out)
+}
+
+/// Known front-end libraries whose versioned URLs we parse from page bodies.
+const JS_LIBS: &[&str] = &[
+    "jquery",
+    "angular",
+    "react-dom",
+    "react",
+    "vue",
+    "lodash",
+    "underscore",
+    "backbone",
+    "moment",
+    "d3",
+    "bootstrap",
+    "handlebars",
+    "knockout",
+    "ember",
+    "dojo",
+];
+
+/// Parse client-side library versions from a page body by scanning the common
+/// CDN/bundle URL shapes: `name@1.2.3`, `name-1.2.3(.min).js`, and
+/// `.../libs/name/1.2.3/...`. These map cleanly onto OSV's npm coverage, so a
+/// version here can be matched to real CVEs. A URL with no dotted version is
+/// ignored.
+pub fn detected_js_libraries(body: &str) -> Vec<DetectedSoftware> {
+    let b = body.to_ascii_lowercase();
+    let mut out: Vec<DetectedSoftware> = Vec::new();
+    for &lib in JS_LIBS {
+        // The delimiter between the library name and its version differs by CDN:
+        // '@' (unpkg/jsdelivr), '-' (bundled file name), '/' (cdnjs path).
+        for delim in ['@', '-', '/'] {
+            let pat = format!("{lib}{delim}");
+            let mut from = 0;
+            while let Some(i) = b[from..].find(&pat) {
+                let start = from + i + pat.len();
+                let ver: String = b[start..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                let version = ver.trim_matches('.').to_string();
+                if version.contains('.') && version.starts_with(|c: char| c.is_ascii_digit()) {
+                    let sw = DetectedSoftware {
+                        name: lib.to_string(),
+                        version,
+                        source_header: "script-src".to_string(),
+                    };
+                    if !out.contains(&sw) {
+                        out.push(sw);
+                    }
+                }
+                from = start.max(from + 1);
+            }
+        }
+    }
+    out
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -665,6 +740,65 @@ mod tests {
         .await
         .unwrap();
         assert!(f.is_empty());
+    }
+
+    #[test]
+    fn js_library_detected_from_each_cdn_shape() {
+        // cdnjs path, unpkg @version, and a bundled filename.
+        let body = r#"
+            <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.4.1/jquery.min.js"></script>
+            <script src="https://unpkg.com/lodash@4.17.15/lodash.js"></script>
+            <script src="/static/js/bootstrap-4.5.2.min.js"></script>
+        "#;
+        let libs = detected_js_libraries(body);
+        assert!(
+            libs.iter()
+                .any(|s| s.name == "jquery" && s.version == "3.4.1")
+        );
+        assert!(
+            libs.iter()
+                .any(|s| s.name == "lodash" && s.version == "4.17.15")
+        );
+        assert!(
+            libs.iter()
+                .any(|s| s.name == "bootstrap" && s.version == "4.5.2")
+        );
+    }
+
+    #[test]
+    fn js_library_without_a_version_is_ignored() {
+        let libs = detected_js_libraries(r#"<script src="/js/jquery.min.js"></script>"#);
+        assert!(libs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enrich_software_flags_a_vulnerable_js_library() {
+        let lookup = MockLookup(vec![(
+            "jquery",
+            KnownVuln {
+                id: "CVE-2020-11022".into(),
+                summary: "jQuery cross-site scripting".into(),
+                severity: Severity::High,
+            },
+        )]);
+        let libs = detected_js_libraries(
+            r#"<script src="/ajax/libs/jquery/3.4.1/jquery.min.js"></script>"#,
+        );
+        let f = enrich_software(&lookup, "https://e.com", &libs)
+            .await
+            .unwrap();
+        let c = f
+            .iter()
+            .find(|x| x.category == "vuln-known-cve")
+            .expect("cve finding");
+        assert!(c.title.contains("CVE-2020-11022"));
+        assert!(
+            c.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("script on the page")
+        );
+        assert_eq!(c.severity, Severity::Medium); // Inspected cap
     }
 
     #[test]
