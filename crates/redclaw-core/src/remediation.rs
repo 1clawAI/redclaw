@@ -7,10 +7,11 @@
 //! actionable on its own.
 //!
 //! Keys are exactly the `category` strings the engine emits. Keep this in step
-//! with the techniques (`redclaw-agentred`), the SAST rules (`redclaw-sast`),
-//! and the MCP-surface findings. A category with no entry returns `None` and the
-//! report simply omits the line — but every category the engine emits today has
-//! one, and a test asserts it.
+//! with the techniques (`redclaw-agentred`), the SAST rules (`redclaw-sast`), the
+//! web and network checks (`redclaw-dast`, `redclaw-net`) and the MCP-surface
+//! findings. A category with no entry returns `None` and the report simply omits
+//! the line — but every category the engine emits today has one, and a test
+//! asserts it.
 
 /// Concise, actionable remediation for a finding `category`, or `None` for an
 /// unknown category.
@@ -74,6 +75,43 @@ pub fn remediation_for(category: &str) -> Option<&'static str> {
              secrets manager at runtime, and add a pre-commit/CI secret scan to keep \
              them out."
         }
+        // --- DAST + network ---
+        "web-config" => {
+            "Serve the site over HTTPS only and set the missing security headers at the \
+             proxy or framework level, so every response carries them. Mark cookies \
+             Secure, HttpOnly and SameSite, and remove version numbers from the Server \
+             and X-Powered-By headers."
+        }
+        "web-active" => {
+            "Open the matched URL and confirm the result, then remove the exposed file, \
+             panel or setting, or require a login for it. Rotate any credential it \
+             revealed. For a subdomain takeover, delete the dangling DNS record or \
+             reclaim the service it points to."
+        }
+        "web-injection" => {
+            "Handle the parameter by where it ends up: bind it in a parameterized query, \
+             encode it for the HTML context, resolve file paths and reject any outside \
+             the intended directory, and allow redirects only to a fixed list of \
+             destinations."
+        }
+        "api-authz" => {
+            "Check authorization on the server for every request: require a valid \
+             credential, confirm the caller owns the requested object, and enforce the \
+             scope the operation declares. Return 401, 403 or 404 on failure, and \
+             rate-limit each caller."
+        }
+        "identity" => {
+            "Pin the accepted JWT algorithms, reject alg=none, verify every signature and \
+             issue short-lived tokens. Publish provider endpoints over HTTPS only, use \
+             the authorization code flow with S256 PKCE, and turn off the implicit \
+             grant. Replace any default or weak password that was found."
+        }
+        "network" => {
+            "Close the port or restrict it to a VPN or an allowlist of source addresses, \
+             and require authentication on the service itself. Replace cleartext \
+             protocols with encrypted ones, require TLS 1.2 or newer, and renew \
+             certificates automatically."
+        }
         _ => return None,
     })
 }
@@ -83,7 +121,7 @@ mod tests {
     use super::*;
 
     /// Every category the engine emits today must have remediation. If a new
-    /// technique or SAST rule adds a category, add its guidance here too.
+    /// technique, rule or check adds a category, add its guidance here too.
     #[test]
     fn every_emitted_category_has_remediation() {
         let emitted = [
@@ -100,6 +138,13 @@ mod tests {
             "command-injection",
             "sql-injection",
             "secret-management",
+            // DAST + network
+            "web-config",
+            "web-active",
+            "web-injection",
+            "api-authz",
+            "identity",
+            "network",
         ];
         for c in emitted {
             assert!(
