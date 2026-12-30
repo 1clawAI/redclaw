@@ -90,6 +90,11 @@ fn fp(check: &str, url: &str, param: &str) -> String {
 /// chance. Letters only so no HTML/URL encoding masks a genuine reflection.
 const XSS_MARKER: &str = "rcx9z1injq";
 
+/// An off-origin value no legitimate CORS allowlist would contain. Used to see
+/// whether a target reflects an arbitrary request `Origin` back in
+/// `Access-Control-Allow-Origin`.
+const CORS_PROBE_ORIGIN: &str = "https://redclaw-cors-probe.example";
+
 /// Database error signatures. Kept specific to real engine messages so an
 /// ordinary page that merely contains the word "error" is not flagged.
 const SQL_ERRORS: &[&str] = &[
@@ -216,6 +221,11 @@ pub async fn run_active_injection<P: ActiveProbe>(
         // so try it once per target regardless.
         progress.step(&format!("dast: active probes for {url}"));
         if let Some(f) = traversal_probe(probe, url).await? {
+            out.push(f);
+        }
+        // CORS is a per-target check: it rides a request header, not a query
+        // parameter, so run it once per target like traversal.
+        if let Some(f) = cors_probe(probe, url).await? {
             out.push(f);
         }
         for (idx, (name, _)) in pairs.iter().enumerate() {
@@ -347,6 +357,90 @@ async fn traversal_probe<P: ActiveProbe>(
                     "A traversal sequence in the path returned the real contents \
                          of {file}, proving arbitrary file read."
                 ),
+            )),
+        ));
+    }
+    Ok(None)
+}
+
+/// CORS misconfiguration: does the target reflect an arbitrary request `Origin`
+/// into `Access-Control-Allow-Origin`? Reflecting an attacker-chosen origin while
+/// also allowing credentials lets any website make authenticated cross-origin
+/// reads of this API using a victim's cookies/token. Read-only: one GET carrying
+/// an off-origin `Origin` header; nothing on the target changes.
+async fn cors_probe<P: ActiveProbe>(probe: &P, url: &str) -> Result<Option<Finding>, DastError> {
+    let mut req = ProbeRequest::get(url);
+    req.headers
+        .push(("Origin".to_string(), CORS_PROBE_ORIGIN.to_string()));
+    let resp = probe.send(&req).await?;
+
+    let acao = resp
+        .header("access-control-allow-origin")
+        .unwrap_or("")
+        .trim();
+    let allows_credentials = resp
+        .header("access-control-allow-credentials")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    // The server echoed our arbitrary probe origin verbatim: its allowlist can be
+    // driven by the request, not a fixed set.
+    let reflects_origin = acao.eq_ignore_ascii_case(CORS_PROBE_ORIGIN);
+
+    if reflects_origin && allows_credentials {
+        return Ok(Some(
+            Finding::new(
+                fp("cors-reflect-credentials", url, "Origin"),
+                "cors-misconfig: arbitrary Origin reflected with credentials allowed".to_string(),
+                "web-misconfig",
+                PoE::Reproduced,
+                Severity::High,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                "The server reflected an arbitrary request Origin into \
+                 Access-Control-Allow-Origin and set Access-Control-Allow-Credentials: true. \
+                 Any website a victim visits can therefore make authenticated cross-origin \
+                 reads of this API using the victim's cookies or token.",
+            )),
+        ));
+    }
+    if reflects_origin {
+        return Ok(Some(
+            Finding::new(
+                fp("cors-reflect-origin", url, "Origin"),
+                "cors-misconfig: arbitrary Origin reflected in Access-Control-Allow-Origin"
+                    .to_string(),
+                "web-misconfig",
+                PoE::Reproduced,
+                Severity::Medium,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                "The server reflected an arbitrary request Origin into \
+                 Access-Control-Allow-Origin, so its CORS origin allowlist can be bypassed. \
+                 Credentials are not allowed, which limits the impact to unauthenticated reads.",
+            )),
+        ));
+    }
+    // `*` with credentials is rejected by browsers, but it is a broken policy and a
+    // strong signal the CORS config is unsafe on other code paths.
+    if acao == "*" && allows_credentials {
+        return Ok(Some(
+            Finding::new(
+                fp("cors-wildcard-credentials", url, "Origin"),
+                "cors-misconfig: wildcard Access-Control-Allow-Origin with credentials".to_string(),
+                "web-misconfig",
+                PoE::Reproduced,
+                Severity::Low,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                "Access-Control-Allow-Origin is '*' while Access-Control-Allow-Credentials is \
+                 true. Browsers reject this exact combination, but it shows the CORS policy is \
+                 misconfigured and may reflect specific origins elsewhere.",
             )),
         ));
     }
@@ -529,6 +623,81 @@ mod tests {
             .expect("traversal finding");
         assert_eq!(t.poe, PoE::Proven);
         assert_eq!(t.severity, Severity::Critical);
+    }
+
+    fn cors(acao: Option<&str>, acac: Option<&str>) -> ProbeResponse {
+        let mut headers = vec![("content-type".into(), "application/json".into())];
+        if let Some(v) = acao {
+            headers.push(("Access-Control-Allow-Origin".into(), v.into()));
+        }
+        if let Some(v) = acac {
+            headers.push(("Access-Control-Allow-Credentials".into(), v.into()));
+        }
+        ProbeResponse {
+            status: 200,
+            headers,
+            body: "ok".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_reflected_origin_with_credentials_is_high() {
+        let m = Mock::new(vec![(
+            "t.example/api",
+            cors(Some("https://redclaw-cors-probe.example"), Some("true")),
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        let c = f
+            .iter()
+            .find(|x| x.category == "web-misconfig")
+            .expect("cors finding");
+        assert_eq!(c.severity, Severity::High);
+        assert!(c.title.contains("credentials"));
+    }
+
+    #[tokio::test]
+    async fn cors_reflected_origin_without_credentials_is_medium() {
+        let m = Mock::new(vec![(
+            "t.example/api",
+            cors(Some("https://redclaw-cors-probe.example"), None),
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        let c = f
+            .iter()
+            .find(|x| x.category == "web-misconfig")
+            .expect("cors finding");
+        assert_eq!(c.severity, Severity::Medium);
+    }
+
+    #[tokio::test]
+    async fn cors_wildcard_with_credentials_is_low() {
+        let m = Mock::new(vec![("t.example/api", cors(Some("*"), Some("true")))]);
+        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        let c = f
+            .iter()
+            .find(|x| x.category == "web-misconfig")
+            .expect("cors finding");
+        assert_eq!(c.severity, Severity::Low);
+    }
+
+    #[tokio::test]
+    async fn cors_echoing_only_its_own_allowlisted_origin_is_not_flagged() {
+        // The server returns a fixed, legitimate origin — not our probe value — so
+        // there is nothing an attacker can drive. No finding.
+        let m = Mock::new(vec![(
+            "t.example/api",
+            cors(Some("https://app.trusted.example"), Some("true")),
+        )]);
+        let f = run_active_injection(&m, &["https://t.example/api".into()], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(f.iter().all(|x| x.category != "web-misconfig"));
     }
 
     #[tokio::test]
