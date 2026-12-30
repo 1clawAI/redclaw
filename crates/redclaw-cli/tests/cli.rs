@@ -44,6 +44,33 @@ fn scan_finds_a_vulnerability_and_renders_json() {
 }
 
 #[test]
+fn report_reads_scan_json_output_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "import os\nos.system(user_cmd)\n").unwrap();
+    let scan = redclaw()
+        .arg("scan")
+        .arg(dir.path())
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(scan.status.success());
+    let fpath = dir.path().join("findings.json");
+    fs::write(&fpath, &scan.stdout).unwrap();
+
+    let rep = redclaw()
+        .arg("report")
+        .arg(&fpath)
+        .arg("--baseline")
+        .arg(&fpath)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&rep.stderr);
+    assert!(rep.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("0 fixed, 0 new, 1 still present"));
+    assert!(String::from_utf8_lossy(&rep.stdout).contains("1 finding(s)."));
+}
+
+#[test]
 fn scan_then_report_roundtrips() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.py"), "import os\nos.system(user_cmd)\n").unwrap();

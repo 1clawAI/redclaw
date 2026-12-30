@@ -17,9 +17,10 @@ mod venice;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use redclaw_core::Severity;
+use redclaw_core::model::Finding;
 use redclaw_report::{Report, ReverifyDiff};
 use redclaw_sast::{CoverageLedger, HeuristicReviewer, scan_repo};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Process exit code when a `--fail-on` gate trips (distinct from 1, which
 /// anyhow uses for an internal error, so CI can tell a found-issue from a crash).
@@ -82,9 +83,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = FailOn::None)]
         fail_on: FailOn,
     },
-    /// Re-render a saved findings JSON (an array of findings) as a report.
+    /// Re-render saved findings JSON (from `engage` or `scan --format json`) as a report.
     Report {
-        /// Path to a JSON file containing an array of findings.
+        /// Path to an array of findings, or a report from `scan --format json`.
         findings: PathBuf,
         #[arg(long, default_value = "report")]
         engagement: String,
@@ -125,6 +126,22 @@ fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Read findings from a bare array (`engage`) or a whole report (`scan --format json`).
+fn read_findings(path: &Path) -> Result<Vec<Finding>> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    if let Some(findings) = json.get_mut("findings") {
+        json = findings.take();
+    }
+    serde_json::from_value(json).with_context(|| {
+        format!(
+            "parsing {} (expected an array of findings or a JSON report)",
+            path.display()
+        )
+    })
 }
 
 fn emit(report: &Report, format: Format) -> Result<()> {
@@ -171,17 +188,10 @@ async fn main() -> Result<()> {
             format,
             baseline,
         } => {
-            let bytes = std::fs::read(&findings)
-                .with_context(|| format!("reading {}", findings.display()))?;
-            let parsed: Vec<redclaw_core::model::Finding> = serde_json::from_slice(&bytes)
-                .context("parsing findings JSON (expected an array)")?;
+            let parsed = read_findings(&findings)?;
             // Reverify against a baseline, if one was given: which findings closed.
             if let Some(base_path) = baseline {
-                let base_bytes = std::fs::read(&base_path)
-                    .with_context(|| format!("reading baseline {}", base_path.display()))?;
-                let base: Vec<redclaw_core::model::Finding> =
-                    serde_json::from_slice(&base_bytes)
-                        .context("parsing baseline findings JSON (expected an array)")?;
+                let base = read_findings(&base_path).context("reading the baseline")?;
                 let diff = ReverifyDiff::compute(&base, &parsed);
                 eprintln!("\n{}", diff.summary());
                 for fp in &diff.fixed {
