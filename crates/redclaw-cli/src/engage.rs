@@ -1985,10 +1985,52 @@ mod active_integration {
                     .to_string();
                 let t = target.to_ascii_lowercase();
                 let has_auth = head.to_ascii_lowercase().contains("\nauthorization:");
+                // The host-header probe sends this off-origin marker.
+                let has_hhi_marker = head.contains("redclaw-hhi-probe.example");
 
                 let (status, ctype, extra, body): (&str, &str, &str, String) = if t
-                    .contains("/.well-known/openid-configuration")
+                    .starts_with("/crawlroot")
                 {
+                    // A page that links to a same-origin injectable URL and an
+                    // off-origin URL (which the crawler must drop).
+                    (
+                        "200 OK",
+                        "text/html",
+                        "",
+                        "<a href=\"/item?id=1\">x</a><a href=\"http://evil.example/x\">e</a>"
+                            .into(),
+                    )
+                } else if t.starts_with("/secure") {
+                    // SQLi that only surfaces to an AUTHENTICATED request: the quote
+                    // provokes a DB error only with a bearer token, so an
+                    // unauthenticated scan sees a clean page.
+                    if has_auth && t.contains("%27") {
+                        (
+                            "500 Internal Server Error",
+                            "text/plain",
+                            "",
+                            "You have an error in your SQL syntax; check the manual".into(),
+                        )
+                    } else {
+                        ("200 OK", "text/plain", "", "ok".into())
+                    }
+                } else if t.starts_with("/weakcsp") {
+                    // A CSP that is present but toothless (unsafe-inline).
+                    (
+                        "200 OK",
+                        "text/html",
+                        "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'\r\n",
+                        "<html>ok</html>".into(),
+                    )
+                } else if t.starts_with("/hhi") && has_hhi_marker {
+                    // Reflects the attacker X-Forwarded-Host into the redirect.
+                    (
+                        "302 Found",
+                        "text/plain",
+                        "Location: https://redclaw-hhi-probe.example/login\r\n",
+                        String::new(),
+                    )
+                } else if t.contains("/.well-known/openid-configuration") {
                     // Weak provider metadata: cleartext issuer, implicit grant,
                     // no PKCE, a `none` auth method, no JWKS.
                     ("200 OK", "application/json", "", r#"{"issuer":"http://idp.local","authorization_endpoint":"https://idp.local/authorize","token_endpoint":"https://idp.local/token","response_types_supported":["code","token"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["none"]}"#.into())
@@ -2145,6 +2187,140 @@ mod active_integration {
                 .iter()
                 .any(|f| f.title.contains("without credentials")),
             "expected a broken-auth finding, got {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    // ---- live dogfood of the web/API breadth additions (real sockets) ----
+
+    #[tokio::test]
+    async fn crawler_discovers_same_origin_targets_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let seed = format!("http://127.0.0.1:{port}/crawlroot");
+        let all = redclaw_dast::active::crawl_targets(&probe(), &[seed], 50, 2)
+            .await
+            .expect("crawl ran");
+        assert!(
+            all.iter().any(|u| u.contains("/item?id=1")),
+            "crawler folds in the same-origin link, got {all:?}"
+        );
+        assert!(
+            !all.iter().any(|u| u.contains("evil.example")),
+            "crawler never leaves the origin, got {all:?}"
+        );
+        // End to end: injecting the crawled set reaches the discovered URL's SQLi.
+        let findings = redclaw_dast::active::run_active_injection(
+            &probe(),
+            &all,
+            &[],
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("injection ran");
+        assert!(
+            findings.iter().any(|f| f.title.contains("SQL error")),
+            "the crawled target's SQLi is found, got {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_scan_reaches_behind_auth_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let target = format!("http://127.0.0.1:{port}/secure?id=1");
+        let auth = vec![("Authorization".to_string(), "Bearer t".to_string())];
+        let authed = redclaw_dast::active::run_active_injection(
+            &probe(),
+            std::slice::from_ref(&target),
+            &auth,
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("authed injection ran");
+        assert!(
+            authed.iter().any(|f| f.title.contains("SQL error")),
+            "authenticated scan reaches the SQLi behind auth, got {:?}",
+            authed.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+        let anon = redclaw_dast::active::run_active_injection(
+            &probe(),
+            &[target],
+            &[],
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("anon injection ran");
+        assert!(
+            !anon.iter().any(|f| f.title.contains("SQL error")),
+            "an unauthenticated scan cannot reach it, got {:?}",
+            anon.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn host_header_injection_flagged_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let target = format!("http://127.0.0.1:{port}/hhi");
+        let findings = redclaw_dast::active::run_active_injection(
+            &probe(),
+            &[target],
+            &[],
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("injection ran");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.title.contains("host-header-injection")),
+            "X-Forwarded-Host reflection into Location is flagged, got {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn weak_csp_flagged_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let url = format!("http://127.0.0.1:{port}/weakcsp");
+        let resp = probe().send(&ProbeRequest::get(&url)).await.expect("fetch");
+        let info = redclaw_dast::ResponseInfo {
+            status: resp.status,
+            headers: resp.headers,
+            tls: None,
+        };
+        let findings = redclaw_dast::analyze(&url, &info);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.title.contains("Weak Content-Security-Policy")),
+            "a present-but-toothless CSP is flagged over the socket, got {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn api_write_method_broken_auth_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let base = format!("http://127.0.0.1:{port}");
+        let spec = serde_json::json!({
+            "openapi": "3.0.0",
+            "security": [{ "bearerAuth": [] }],
+            "paths": { "/users/{id}": { "post": {} } }
+        });
+        let findings = redclaw_dast::api::run_api_pentest(
+            &probe(),
+            &base,
+            &spec,
+            &[],
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("api pentest ran");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.title.contains("without credentials")),
+            "a secured WRITE served without a token is broken auth, got {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
         );
     }
