@@ -72,3 +72,26 @@ fn scan_then_report_roundtrips() {
     assert!(md.contains("# RedClaw report"));
     assert!(md.contains("## Findings"));
 }
+
+/// `scan` findings are capped at Medium, so a stricter default would never fail a build.
+#[test]
+fn action_default_gate_fails_on_a_finding() {
+    let action = include_str!("../../../action.yml");
+    let (_, input) = action.split_once("  fail-on:\n").unwrap();
+    let default = input
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("default: "))
+        .unwrap()
+        .trim_matches('"');
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("app.js"), "const x = eval(userInput);\n").unwrap();
+
+    let out = redclaw()
+        .arg("scan")
+        .arg(dir.path())
+        .args(["--fail-on", default])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "fail-on {default} did not trip");
+}
