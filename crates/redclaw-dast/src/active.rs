@@ -142,6 +142,35 @@ fn contains_sql_error(body: &str) -> bool {
     SQL_ERRORS.iter().any(|sig| b.contains(sig))
 }
 
+/// Framework stack-trace and debug-page signatures. Specific to real runtime
+/// error output so an ordinary page that merely says "error" is not flagged,
+/// and disjoint from `SQL_ERRORS` so a database error is not double-counted.
+const STACK_TRACES: &[&str] = &[
+    "traceback (most recent call last)", // Python
+    "werkzeug.exceptions",               // Flask debug
+    "django.core.exceptions",            // Django
+    "exception in thread \"",            // Java
+    "org.springframework.",              // Spring
+    "java.lang.nullpointerexception",    // Java NPE
+    "at java.base/",                     // Java stack frame
+    "goroutine ",                        // Go panic dump
+    "panic: runtime error",              // Go
+    "system.nullreferenceexception",     // .NET
+    "microsoft.aspnetcore.diagnostics",  // ASP.NET Core dev page
+    "actioncontroller::",                // Rails
+    "activerecord::",                    // Rails
+    "fatal error: uncaught",             // PHP
+    "stack trace:",                      // PHP / generic
+    "node:internal/",                    // Node.js internal frame
+    "at processticksandrejections",      // Node.js async trace
+];
+
+/// Returns the matched stack-trace signature, if the body carries one.
+fn contains_stack_trace(body: &str) -> Option<&'static str> {
+    let b = body.to_ascii_lowercase();
+    STACK_TRACES.iter().copied().find(|sig| b.contains(sig))
+}
+
 /// Split a URL into (prefix-before-query, query pairs). Returns an empty vec
 /// when there is no query string.
 fn query_params(url: &str) -> (String, Vec<(String, String)>) {
@@ -242,6 +271,11 @@ pub async fn run_active_injection<P: ActiveProbe>(
             if let Some(f) = sql_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await? {
                 out.push(f);
             }
+            if let Some(f) =
+                stack_trace_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await?
+            {
+                out.push(f);
+            }
             if let Some(f) = xss_probe(probe, url, &base_q, &pairs, idx, name).await? {
                 out.push(f);
             }
@@ -283,6 +317,51 @@ async fn sql_probe<P: ActiveProbe>(
                 "A single quote in this parameter produced a database error that the \
                  baseline request did not. The parameter reaches a SQL statement \
                  unparameterised.",
+            )),
+        ));
+    }
+    Ok(None)
+}
+
+/// Verbose-error / stack-trace disclosure (OWASP API8 security misconfiguration):
+/// a malformed value drives the parameter down an unhandled code path and the
+/// server returns a framework stack trace or debug page. Baseline-compared so a
+/// page that always renders a trace is not credited; the matched signature is
+/// disjoint from the SQL-error set, so a database error is reported as SQLi, not
+/// here. Read-only: a benign malformed string, no state change.
+async fn stack_trace_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+    base_q: &str,
+    pairs: &[(String, String)],
+    idx: usize,
+    name: &str,
+    baseline: &ProbeResponse,
+) -> Result<Option<Finding>, DastError> {
+    // `[]`-shaped and null-byte input commonly breaks strict type coercion and
+    // array/number parsers, surfacing an unhandled exception.
+    let req = ProbeRequest::get(with_param(base_q, pairs, idx, "rcprobe%5B%5D%00"));
+    let resp = probe.send(&req).await?;
+    if let Some(sig) = contains_stack_trace(&resp.body)
+        && contains_stack_trace(&baseline.body).is_none()
+    {
+        return Ok(Some(
+            Finding::new(
+                fp("verbose-error", url, name),
+                format!("verbose-error: stack trace disclosed via `{name}`"),
+                "web-misconfig",
+                PoE::Reproduced,
+                Severity::Medium,
+            )
+            .with_detail(evidence(
+                &req,
+                &resp,
+                &format!(
+                    "A malformed value in this parameter produced a framework stack trace \
+                     (matched: {sig:?}) that the baseline request did not. Debug/verbose errors \
+                     leak internal paths, library versions and logic an attacker can use, and \
+                     should be replaced with a generic error in production."
+                ),
             )),
         ));
     }
@@ -623,6 +702,73 @@ mod tests {
             .expect("traversal finding");
         assert_eq!(t.poe, PoE::Proven);
         assert_eq!(t.severity, Severity::Critical);
+    }
+
+    #[tokio::test]
+    async fn stack_trace_disclosed_is_medium() {
+        let m = Mock::new(vec![(
+            "rcprobe%5B%5D",
+            ProbeResponse {
+                status: 500,
+                headers: vec![],
+                body: "Traceback (most recent call last):\n  File \"app.py\", line 7\n".into(),
+            },
+        )]);
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/item?id=1".into()],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
+        let c = f
+            .iter()
+            .find(|x| x.title.contains("stack trace disclosed"))
+            .expect("verbose-error finding");
+        assert_eq!(c.severity, Severity::Medium);
+        assert_eq!(c.category, "web-misconfig");
+    }
+
+    #[tokio::test]
+    async fn stack_trace_in_baseline_is_not_credited() {
+        // Every response for this target carries a trace → it is the page, not our
+        // input, so nothing is credited.
+        let m = Mock::new(vec![(
+            "t.example/item",
+            ProbeResponse {
+                status: 500,
+                headers: vec![],
+                body: "panic: runtime error: index out of range\n\ngoroutine 1 [running]:\n".into(),
+            },
+        )]);
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/item?id=1".into()],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
+        assert!(f.iter().all(|x| !x.title.contains("stack trace")));
+    }
+
+    #[tokio::test]
+    async fn a_generic_error_page_is_not_a_stack_trace() {
+        let m = Mock::new(vec![(
+            "rcprobe%5B%5D",
+            ProbeResponse {
+                status: 400,
+                headers: vec![],
+                body: "{\"error\":\"Bad Request\"}".into(),
+            },
+        )]);
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/item?id=1".into()],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
+        assert!(f.iter().all(|x| !x.title.contains("stack trace")));
     }
 
     fn cors(acao: Option<&str>, acac: Option<&str>) -> ProbeResponse {
