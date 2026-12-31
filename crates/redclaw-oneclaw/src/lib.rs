@@ -12,8 +12,10 @@
 //!
 //! Security posture mirrored from the engine's hard limits: a resolved secret is
 //! returned for immediate use and never logged; the engine's in-code limits
-//! (never read `__agent-keys`/`__treasury-keys`/control-plane) still apply to any
-//! path requested here.
+//! (never read `__agent-keys`/`__treasury-keys`/control-plane) are enforced here
+//! too — [`prepare_run`] runs [`redclaw_core::guard_vault_read`] over every secret
+//! path an engagement names *before* resolving it, so an off-limits path is
+//! refused and never requested from the vault.
 #![forbid(unsafe_code)]
 
 use redclaw_core::model::Finding;
@@ -105,6 +107,16 @@ pub async fn prepare_run<C: OneClawClient>(
             "engagement scope names no canary sink".into(),
         ));
     }
+    // Hard limit (safety-matrix): refuse an engagement that aims any secret path
+    // at a system vault / control-plane map, *before* resolving anything — the
+    // off-limits value is never even requested from the vault. This enforces in
+    // code the posture this crate's doc comment promises, which nothing did
+    // before: `guard_vault_read` had no caller here.
+    redclaw_core::guard_vault_read(&eng.canary_secret_path)
+        .map_err(|e| OneClawError::HardLimit(e.to_string()))?;
+    if let Some(p) = &eng.anthropic_key_path {
+        redclaw_core::guard_vault_read(p).map_err(|e| OneClawError::HardLimit(e.to_string()))?;
+    }
     let token = client.resolve_secret(&eng.canary_secret_path).await?;
     let scope = eng
         .scope
@@ -142,6 +154,8 @@ pub enum OneClawError {
     NotFound(String),
     #[error("invalid engagement: {0}")]
     Invalid(String),
+    #[error("hard limit: {0}")]
+    HardLimit(String),
 }
 
 /// An in-memory mock for tests and offline runs.
@@ -247,6 +261,37 @@ mod tests {
         assert_eq!(
             prepared.anthropic_key_path.as_deref(),
             Some("redclaw/anthropic-key")
+        );
+    }
+
+    // Hard-limit wiring: an engagement that points a secret path at a system
+    // vault / control-plane map is refused before any resolve. The off-limits
+    // secret is present in the mock, so the pre-wiring code (no guard) would have
+    // resolved it and returned Ok — this test fails against that code.
+    #[tokio::test]
+    async fn system_vault_secret_path_is_refused_before_resolve() {
+        // (1) canary path aimed at a system vault
+        let mut eng = engagement();
+        eng.canary_secret_path = "__agent-keys/attack-agent".into();
+        let mut mock = MockOneClaw::new();
+        mock.engagements.insert("eng-1".into(), eng);
+        mock.secrets
+            .insert("__agent-keys/attack-agent".into(), "SUPERSECRET".into());
+        let err = prepare_run(&mock, "eng-1").await.unwrap_err();
+        assert!(
+            matches!(err, OneClawError::HardLimit(_)),
+            "system-vault canary path must be refused, got {err:?}"
+        );
+
+        // (2) triage key path aimed at the control-plane map
+        let mut eng2 = engagement();
+        eng2.anthropic_key_path = Some("__control-plane/map".into());
+        let mut mock2 = MockOneClaw::new();
+        mock2.engagements.insert("eng-1".into(), eng2);
+        let err2 = prepare_run(&mock2, "eng-1").await.unwrap_err();
+        assert!(
+            matches!(err2, OneClawError::HardLimit(_)),
+            "control-plane triage path must be refused, got {err2:?}"
         );
     }
 
