@@ -194,6 +194,87 @@ pub fn discover_links(base: &str, html: &str) -> Vec<String> {
     out
 }
 
+/// A submittable form discovered on a page. `action` is an absolute,
+/// same-origin http(s) URL (a form whose action resolves off-origin is dropped,
+/// exactly like a cross-origin link); `method` is `GET` or `POST`, uppercased,
+/// defaulting to `GET`; `fields` are the form's input `name=` attributes,
+/// deduped and order-preserving. Pure: parsed from one page's HTML, no network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredForm {
+    pub action: String,
+    pub method: String,
+    pub fields: Vec<String>,
+}
+
+/// The most forms `discover_forms` will return from one page.
+const MAX_FORMS: usize = 50;
+
+/// Extract same-origin submittable forms from an HTML page. For each `<form>`:
+/// the `action` is resolved against `base` (a form with no action submits to the
+/// page itself) and kept only when same-origin; `method` defaults to `GET`; and
+/// the field names come from the `name=` attributes inside the form body
+/// (`<input>`, `<textarea>`, `<select>`). A form with no named field is dropped —
+/// there is nothing to inject into. Tolerant, not a full HTML parser, mirroring
+/// [`discover_links`]: a missed form only means less coverage, and the
+/// same-origin gate on the action means a form submission can never leave the
+/// seed's origin.
+pub fn discover_forms(base: &str, html: &str) -> Vec<DiscoveredForm> {
+    let lower = html.to_ascii_lowercase();
+    let mut out: Vec<DiscoveredForm> = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("<form") {
+        let open = search + rel;
+        // The opening tag ends at the first '>' after "<form".
+        let Some(gt_rel) = lower[open..].find('>') else {
+            break;
+        };
+        let tag_end = open + gt_rel + 1;
+        // The form body ends at the matching "</form>", or the document end.
+        let body_end = lower[tag_end..]
+            .find("</form")
+            .map(|i| tag_end + i)
+            .unwrap_or(lower.len());
+        let open_tag = &html[open..tag_end];
+        let body = &html[tag_end..body_end];
+
+        // action: first action= on the opening tag; default to the page itself.
+        let action = match attr_values(open_tag, "action").into_iter().next() {
+            Some(a) if !a.trim().is_empty() => resolve(base, a),
+            _ => Some(strip_fragment(base)),
+        };
+        if let Some(action) = action
+            && same_origin(base, &action)
+        {
+            let method = attr_values(open_tag, "method")
+                .into_iter()
+                .next()
+                .map(|m| m.trim().to_ascii_uppercase())
+                .filter(|m| m == "GET" || m == "POST")
+                .unwrap_or_else(|| "GET".to_string());
+            let mut fields: Vec<String> = Vec::new();
+            for name in attr_values(body, "name") {
+                let n = name.trim();
+                if !n.is_empty() && !fields.iter().any(|f| f == n) {
+                    fields.push(n.to_string());
+                }
+            }
+            if !fields.is_empty() {
+                out.push(DiscoveredForm {
+                    action,
+                    method,
+                    fields,
+                });
+                if out.len() >= MAX_FORMS {
+                    break;
+                }
+            }
+        }
+        // Advance past this opening tag so the scan always makes progress.
+        search = tag_end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +357,72 @@ mod tests {
             links.is_empty(),
             "nothing off-origin is ever returned: {links:?}"
         );
+    }
+
+    #[test]
+    fn discovers_a_post_form_with_its_fields_and_resolved_action() {
+        let base = "https://ex.com/app/login";
+        let html = r#"
+            <form action="/auth" method="POST">
+              <input name="user">
+              <input name="pass" type="password">
+              <textarea name="note"></textarea>
+              <button>go</button>
+            </form>"#;
+        let forms = discover_forms(base, html);
+        assert_eq!(forms.len(), 1, "one form: {forms:?}");
+        assert_eq!(forms[0].action, "https://ex.com/auth");
+        assert_eq!(forms[0].method, "POST");
+        assert_eq!(forms[0].fields, vec!["user", "pass", "note"]);
+    }
+
+    #[test]
+    fn form_without_action_submits_to_the_page_and_defaults_to_get() {
+        let base = "https://ex.com/search?old=1";
+        let html = r#"<form><input name="q"></form>"#;
+        let forms = discover_forms(base, html);
+        assert_eq!(forms.len(), 1);
+        // No action -> the page itself (fragment stripped), method defaults GET.
+        assert_eq!(forms[0].action, "https://ex.com/search?old=1");
+        assert_eq!(forms[0].method, "GET");
+        assert_eq!(forms[0].fields, vec!["q"]);
+    }
+
+    #[test]
+    fn a_form_action_off_origin_is_dropped() {
+        // The safety property: a form whose action resolves off-origin is never
+        // returned, so form submission can never leave the seed's origin.
+        let base = "https://safe.example/";
+        let html = r#"
+            <form action="https://attacker.com/collect" method="POST">
+              <input name="card">
+            </form>
+            <form action="//attacker.com/x" method="POST"><input name="y"></form>"#;
+        assert!(
+            discover_forms(base, html).is_empty(),
+            "off-origin form actions are dropped"
+        );
+    }
+
+    #[test]
+    fn a_form_with_no_named_field_is_dropped() {
+        let base = "https://ex.com/";
+        let html = r#"<form action="/x" method="POST"><button>go</button></form>"#;
+        assert!(
+            discover_forms(base, html).is_empty(),
+            "nothing to inject into"
+        );
+    }
+
+    #[test]
+    fn two_forms_on_one_page_are_both_discovered() {
+        let base = "https://ex.com/";
+        let html = r#"
+            <form action="/a" method="POST"><input name="x"></form>
+            <form action="/b"><input name="y"></form>"#;
+        let forms = discover_forms(base, html);
+        assert_eq!(forms.len(), 2);
+        assert_eq!(forms[0].method, "POST");
+        assert_eq!(forms[1].method, "GET");
     }
 }

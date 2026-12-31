@@ -679,23 +679,36 @@ async fn redirect_probe<P: ActiveProbe>(
     Ok(None)
 }
 
+/// What one bounded same-origin crawl discovered: the page `targets` (fed to
+/// query-parameter injection) and the submittable `forms` (fed to form-body
+/// injection). Collected in a single walk, so enabling form testing does not
+/// double the crawl's request footprint.
+pub struct CrawlResult {
+    pub targets: Vec<String>,
+    pub forms: Vec<crate::crawl::DiscoveredForm>,
+}
+
 /// Bounded same-origin crawl. Starting from `seeds`, fetch each page and fold the
-/// same-origin links it reveals back into the target set, up to `max_pages` total
-/// URLs and `max_depth` link hops from a seed. Returns the full target set (seeds
-/// first, then what was discovered), deduped and order-preserving.
+/// same-origin links and submittable forms it reveals into the result, up to
+/// `max_pages` total URLs and `max_depth` link hops from a seed. `targets` is
+/// seeds first, then what was discovered, deduped and order-preserving; `forms`
+/// is deduped on (action, method, fields).
 ///
-/// Safe by construction: [`crate::crawl::discover_links`] only yields URLs on the
-/// page's own origin, so the crawl can never be steered off a seed's origin. A
-/// page that cannot be fetched simply contributes no links.
-pub async fn crawl_targets<P: ActiveProbe>(
+/// Safe by construction: [`crate::crawl::discover_links`] and
+/// [`crate::crawl::discover_forms`] only yield URLs/actions on the page's own
+/// origin, so neither the crawl nor a later form submission can be steered off a
+/// seed's origin. A page that cannot be fetched simply contributes nothing.
+pub async fn crawl_site<P: ActiveProbe>(
     probe: &P,
     seeds: &[String],
     max_pages: usize,
     max_depth: usize,
-) -> Result<Vec<String>, DastError> {
+) -> Result<CrawlResult, DastError> {
     use std::collections::{HashSet, VecDeque};
     let mut visited: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut forms: Vec<crate::crawl::DiscoveredForm> = Vec::new();
+    let mut form_seen: HashSet<(String, String, Vec<String>)> = HashSet::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     for s in seeds {
         if seen.insert(s.clone()) {
@@ -713,6 +726,16 @@ pub async fn crawl_targets<P: ActiveProbe>(
         let Ok(resp) = probe.send(&ProbeRequest::get(&url)).await else {
             continue;
         };
+        for form in crate::crawl::discover_forms(&url, &resp.body) {
+            let key = (
+                form.action.clone(),
+                form.method.clone(),
+                form.fields.clone(),
+            );
+            if form_seen.insert(key) {
+                forms.push(form);
+            }
+        }
         for link in crate::crawl::discover_links(&url, &resp.body) {
             if visited.len() >= max_pages {
                 break;
@@ -723,7 +746,184 @@ pub async fn crawl_targets<P: ActiveProbe>(
             }
         }
     }
-    Ok(visited)
+    Ok(CrawlResult {
+        targets: visited,
+        forms,
+    })
+}
+
+/// A crawl that returns only the page targets. Thin wrapper over [`crawl_site`]
+/// for callers that do not probe forms.
+pub async fn crawl_targets<P: ActiveProbe>(
+    probe: &P,
+    seeds: &[String],
+    max_pages: usize,
+    max_depth: usize,
+) -> Result<Vec<String>, DastError> {
+    Ok(crawl_site(probe, seeds, max_pages, max_depth)
+        .await?
+        .targets)
+}
+
+/// Build a urlencoded form body with `inject` in the field at `target_idx` and a
+/// benign marker in every other field. `target_idx == usize::MAX` injects
+/// nothing (the baseline submission). Field names and the injected payload are
+/// used verbatim, matching the query-parameter suite, which encodes its payloads
+/// inline (e.g. `%27`, `%3C..%3E`).
+fn form_body(fields: &[String], target_idx: usize, inject: &str) -> String {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let val = if i == target_idx {
+                inject
+            } else {
+                "rcbaseline1"
+            };
+            format!("{name}={val}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Turn a discovered form + a prepared body into a request. A POST form sends the
+/// body urlencoded; a GET form folds it into the action's query string.
+fn form_request(
+    form: &crate::crawl::DiscoveredForm,
+    body: String,
+    follow_redirects: bool,
+) -> ProbeRequest {
+    if form.method == "POST" {
+        ProbeRequest {
+            method: "POST".into(),
+            url: form.action.clone(),
+            headers: vec![(
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into(),
+            )],
+            body: Some(body),
+            follow_redirects,
+        }
+    } else {
+        let sep = if form.action.contains('?') { '&' } else { '?' };
+        ProbeRequest {
+            method: "GET".into(),
+            url: format!("{}{sep}{body}", form.action),
+            headers: Vec::new(),
+            body: None,
+            follow_redirects,
+        }
+    }
+}
+
+/// Probe discovered forms for error-based SQLi and reflected XSS by submitting
+/// inert markers in each field. Mirrors [`run_active_injection`]: when `auth` is
+/// non-empty every submission carries those headers (forms behind a login), and a
+/// benign baseline submission per field gates the SQL-error signal so an
+/// always-erroring endpoint is not credited.
+///
+/// Only inert markers are ever submitted — a lone quote and a tag-shaped marker,
+/// never a destructive value — so this is safe to point at production, the same
+/// stance as the write-method API pass.
+pub async fn run_form_injection<P: ActiveProbe>(
+    probe: &P,
+    forms: &[crate::crawl::DiscoveredForm],
+    auth: &[(String, String)],
+    progress: &dyn DastProgress,
+) -> Result<Vec<Finding>, DastError> {
+    if auth.is_empty() {
+        form_injection_inner(probe, forms, progress).await
+    } else {
+        let authed = AuthProbe {
+            inner: probe,
+            headers: auth,
+        };
+        form_injection_inner(&authed, forms, progress).await
+    }
+}
+
+async fn form_injection_inner<P: ActiveProbe>(
+    probe: &P,
+    forms: &[crate::crawl::DiscoveredForm],
+    progress: &dyn DastProgress,
+) -> Result<Vec<Finding>, DastError> {
+    let mut out = Vec::new();
+    for form in forms {
+        progress.step(&format!(
+            "dast: form probes for {} {}",
+            form.method, form.action
+        ));
+        // One baseline submission (inert markers in every field) per form.
+        let baseline = probe
+            .send(&form_request(
+                form,
+                form_body(&form.fields, usize::MAX, ""),
+                true,
+            ))
+            .await?;
+        for (idx, name) in form.fields.iter().enumerate() {
+            // SQLi: a lone single quote in this field, compared to the baseline.
+            let sqli_req = form_request(form, form_body(&form.fields, idx, "rcbaseline1%27"), true);
+            let sqli_resp = probe.send(&sqli_req).await?;
+            if contains_sql_error(&sqli_resp.body) && !contains_sql_error(&baseline.body) {
+                out.push(
+                    Finding::new(
+                        fp("sqli-form", &form.action, name),
+                        format!("sqli: SQL error provoked via form field `{name}`"),
+                        "web-injection",
+                        PoE::Reproduced,
+                        Severity::High,
+                    )
+                    .with_detail(evidence(
+                        &sqli_req,
+                        &sqli_resp,
+                        &format!(
+                            "A single quote submitted in the `{name}` field of the {} \
+                             form at {} provoked a database error absent from the \
+                             baseline submission, so the value reaches a SQL query \
+                             unsanitized.",
+                            form.method, form.action
+                        ),
+                    )),
+                );
+            }
+            // XSS: a tag-shaped marker reflected unescaped into an HTML response.
+            let xss_req = form_request(
+                form,
+                form_body(&form.fields, idx, &format!("%3C{XSS_MARKER}%3E")),
+                true,
+            );
+            let xss_resp = probe.send(&xss_req).await?;
+            let ct = xss_resp
+                .header("content-type")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let raw = format!("<{XSS_MARKER}>");
+            if ct.contains("html") && xss_resp.body.contains(&raw) {
+                out.push(
+                    Finding::new(
+                        fp("xss-form", &form.action, name),
+                        format!("reflected-xss: unescaped reflection via form field `{name}`"),
+                        "web-injection",
+                        PoE::Reproduced,
+                        Severity::High,
+                    )
+                    .with_detail(evidence(
+                        &xss_req,
+                        &xss_resp,
+                        &format!(
+                            "A marker submitted in the `{name}` field of the {} form \
+                             at {} was reflected into the HTML response without \
+                             encoding, so an attacker-controlled value can inject \
+                             markup/script.",
+                            form.method, form.action
+                        ),
+                    )),
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1177,5 +1377,183 @@ mod tests {
         assert!(leaked_system_file("root:x:0:0:root:/root:/bin/bash").is_some());
         assert!(leaked_system_file("the root:0:0 of all problems").is_none());
         assert!(leaked_system_file("just a normal page").is_none());
+    }
+
+    /// A probe that can key its response on the request body (POST forms carry
+    /// the injection in the body, not the URL), and records method+url+body.
+    struct FormMock {
+        /// (body-substring, response) — first match on the request body wins.
+        on_body: Vec<(&'static str, ProbeResponse)>,
+        html_pages: Vec<(&'static str, ProbeResponse)>,
+        seen: RefCell<Vec<(String, String, String)>>,
+    }
+    impl ActiveProbe for FormMock {
+        async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError> {
+            self.seen.borrow_mut().push((
+                req.method.clone(),
+                req.url.clone(),
+                req.body.clone().unwrap_or_default(),
+            ));
+            // GET pages (for crawl_site) match on URL.
+            for (needle, resp) in &self.html_pages {
+                if req.url.contains(needle) {
+                    return Ok(resp.clone());
+                }
+            }
+            let hay = req.body.clone().unwrap_or_default() + " " + &req.url;
+            for (needle, resp) in &self.on_body {
+                if hay.contains(needle) {
+                    return Ok(resp.clone());
+                }
+            }
+            Ok(ProbeResponse {
+                status: 200,
+                headers: vec![],
+                body: "ok".into(),
+            })
+        }
+    }
+
+    fn post_form(fields: &[&str]) -> crate::crawl::DiscoveredForm {
+        crate::crawl::DiscoveredForm {
+            action: "https://t.example/auth".into(),
+            method: "POST".into(),
+            fields: fields.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn form_post_sqli_is_flagged_and_baseline_gated() {
+        // SQL error appears only when a quote is in the body.
+        let m = FormMock {
+            on_body: vec![(
+                "%27",
+                ProbeResponse {
+                    status: 500,
+                    headers: vec![],
+                    body: "You have an error in your SQL syntax; near ''".into(),
+                },
+            )],
+            html_pages: vec![],
+            seen: RefCell::new(Vec::new()),
+        };
+        let f = run_form_injection(&m, &[post_form(&["user", "pass"])], &[], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            f.iter().any(|x| x.title.contains("form field")),
+            "sqli via a form field is flagged: {:?}",
+            f.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
+        // Every request was a POST to the action with a urlencoded body.
+        assert!(
+            m.seen
+                .borrow()
+                .iter()
+                .all(|(method, url, _)| method == "POST" && url == "https://t.example/auth"),
+            "form submissions are POSTs to the action"
+        );
+    }
+
+    #[tokio::test]
+    async fn form_post_sqli_not_credited_when_baseline_also_errors() {
+        // The page always errors (even the baseline) -> no finding.
+        let m = FormMock {
+            on_body: vec![(
+                "", // matches everything, including the baseline
+                ProbeResponse {
+                    status: 500,
+                    headers: vec![],
+                    body: "You have an error in your SQL syntax; near ''".into(),
+                },
+            )],
+            html_pages: vec![],
+            seen: RefCell::new(Vec::new()),
+        };
+        let f = run_form_injection(&m, &[post_form(&["q"])], &[], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            f.is_empty(),
+            "an always-erroring endpoint is not credited: {:?}",
+            f.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn form_post_xss_reflection_is_flagged() {
+        let m = FormMock {
+            on_body: vec![(
+                XSS_MARKER,
+                ProbeResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/html".into())],
+                    // The server decoded and reflected the marker raw.
+                    body: format!("<p>hello <{XSS_MARKER}></p>"),
+                },
+            )],
+            html_pages: vec![],
+            seen: RefCell::new(Vec::new()),
+        };
+        let f = run_form_injection(&m, &[post_form(&["comment"])], &[], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            f.iter().any(|x| x.title.contains("unescaped reflection")),
+            "reflected XSS via a form field is flagged: {:?}",
+            f.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn crawl_site_collects_a_form_from_a_page() {
+        let page = ProbeResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/html".into())],
+            body: r#"<form action="/auth" method="POST"><input name="user"></form>"#.into(),
+        };
+        let m = FormMock {
+            on_body: vec![],
+            html_pages: vec![("https://t.example/", page)],
+            seen: RefCell::new(Vec::new()),
+        };
+        let res = crawl_site(&m, &["https://t.example/".into()], 10, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.forms.len(),
+            1,
+            "the form is discovered: {:?}",
+            res.forms
+        );
+        assert_eq!(res.forms[0].action, "https://t.example/auth");
+        assert_eq!(res.forms[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn get_form_folds_the_body_into_the_query_string() {
+        let m = FormMock {
+            on_body: vec![],
+            html_pages: vec![],
+            seen: RefCell::new(Vec::new()),
+        };
+        let get_form = crate::crawl::DiscoveredForm {
+            action: "https://t.example/search".into(),
+            method: "GET".into(),
+            fields: vec!["q".into()],
+        };
+        let _ = run_form_injection(&m, &[get_form], &[], &crate::NoProgress)
+            .await
+            .unwrap();
+        assert!(
+            m.seen
+                .borrow()
+                .iter()
+                .all(|(method, url, body)| method == "GET"
+                    && url.starts_with("https://t.example/search?")
+                    && body.is_empty()),
+            "a GET form rides the query string, not a body: {:?}",
+            m.seen.borrow()
+        );
     }
 }
