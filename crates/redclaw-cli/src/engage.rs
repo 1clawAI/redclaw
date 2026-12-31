@@ -981,21 +981,27 @@ async fn run_dast(
                 .and_then(|a| a.identities.first())
                 .map(|i| vec![(i.auth_header.clone(), i.auth_value.clone())])
                 .unwrap_or_default();
-            // Opt-in crawl: expand the target set with same-origin links before
-            // injecting. Off by default, so the footprint stays exactly the
-            // declared targets; the crawl can never leave a seed's origin.
-            let inj_targets: Vec<String> = if dp.crawl {
-                let t = redclaw_dast::active::crawl_targets(&aprobe, &dp.targets, 50, 2)
-                    .await
-                    .context("crawling for additional targets")?;
-                progress.emit(&step(
-                    "dast: crawl complete".into(),
-                    Some(format!("targets: {}", t.len())),
-                ));
-                t
-            } else {
-                dp.targets.clone()
-            };
+            // Opt-in crawl: expand the target set with same-origin links, and
+            // collect submittable forms, before injecting. Off by default, so the
+            // footprint stays exactly the declared targets and no form is ever
+            // submitted; the crawl can never leave a seed's origin.
+            let (inj_targets, inj_forms): (Vec<String>, Vec<redclaw_dast::crawl::DiscoveredForm>) =
+                if dp.crawl {
+                    let crawled = redclaw_dast::active::crawl_site(&aprobe, &dp.targets, 50, 2)
+                        .await
+                        .context("crawling for additional targets")?;
+                    progress.emit(&step(
+                        "dast: crawl complete".into(),
+                        Some(format!(
+                            "targets: {}, forms: {}",
+                            crawled.targets.len(),
+                            crawled.forms.len()
+                        )),
+                    ));
+                    (crawled.targets, crawled.forms)
+                } else {
+                    (dp.targets.clone(), Vec::new())
+                };
             let mut inj = redclaw_dast::active::run_active_injection(
                 &aprobe,
                 &inj_targets,
@@ -1009,6 +1015,23 @@ async fn run_dast(
                 Some(format!("findings: {}", inj.len())),
             ));
             findings.append(&mut inj);
+            // Submit discovered forms with inert markers (same analyzers as the
+            // query-parameter pass), so injection behind a form POST is caught.
+            if !inj_forms.is_empty() {
+                let mut form_inj = redclaw_dast::active::run_form_injection(
+                    &aprobe,
+                    &inj_forms,
+                    &active_auth,
+                    &Prog(progress),
+                )
+                .await
+                .context("running form injection")?;
+                progress.emit(&step(
+                    "dast: form injection complete".into(),
+                    Some(format!("findings: {}", form_inj.len())),
+                ));
+                findings.append(&mut form_inj);
+            }
         }
         if let Some(api) = &dp.api {
             let idents: Vec<redclaw_dast::api::Identity> = api
@@ -2000,6 +2023,16 @@ mod active_integration {
                         "<a href=\"/item?id=1\">x</a><a href=\"http://evil.example/x\">e</a>"
                             .into(),
                     )
+                } else if t.starts_with("/formroot") {
+                    // A page with a same-origin GET form whose `id` field reaches
+                    // the injectable /item endpoint. The crawler must discover the
+                    // form and the form pass must submit it.
+                    (
+                        "200 OK",
+                        "text/html",
+                        "",
+                        "<form action=\"/item\" method=\"GET\"><input name=\"id\"></form>".into(),
+                    )
                 } else if t.starts_with("/secure") {
                     // SQLi that only surfaces to an AUTHENTICATED request: the quote
                     // provokes a DB error only with a bearer token, so an
@@ -2220,6 +2253,40 @@ mod active_integration {
         assert!(
             findings.iter().any(|f| f.title.contains("SQL error")),
             "the crawled target's SQLi is found, got {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn crawler_discovers_and_submits_a_form_over_a_real_socket() {
+        let port = start_vulnerable_server();
+        let seed = format!("http://127.0.0.1:{port}/formroot");
+        // Crawl discovers the GET form on the page (same-origin action).
+        let crawled = redclaw_dast::active::crawl_site(&probe(), &[seed], 50, 2)
+            .await
+            .expect("crawl ran");
+        assert!(
+            crawled
+                .forms
+                .iter()
+                .any(|f| f.action.contains("/item") && f.fields.iter().any(|n| n == "id")),
+            "the form is discovered, got {:?}",
+            crawled.forms
+        );
+        // Submitting it with inert markers reaches the SQLi behind the form field.
+        let findings = redclaw_dast::active::run_form_injection(
+            &probe(),
+            &crawled.forms,
+            &[],
+            &redclaw_dast::NoProgress,
+        )
+        .await
+        .expect("form injection ran");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.title.contains("form field") && f.title.contains("SQL error")),
+            "the submitted form's SQLi is found, got {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
         );
     }
