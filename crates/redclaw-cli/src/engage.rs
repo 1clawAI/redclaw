@@ -64,7 +64,7 @@ use redclaw_core::model::Transport;
 #[cfg(feature = "http-target")]
 use std::time::Duration;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Sast,
@@ -617,6 +617,39 @@ impl TargetAdapter for HttpTarget {
     }
 }
 
+/// The sandbox-preflight decision for one engagement kind, factored out of
+/// [`run_plan_with`] so the fail-safe is testable without touching the process
+/// environment. SAST is a local file scan with no worker egress and is always
+/// allowed; every target-reaching kind is gated by [`redclaw_sandbox::preflight`]
+/// under the hosted in-job runner (per-run isolation). `egress` declares the
+/// egress control that contains the run (`REDCLAW_EGRESS` — the hosted runner's
+/// firewall/NAT-restricted egress); empty or `"0"` means undeclared, which pauses
+/// a `Required` run. The scope is already frozen and authorized by the caller, so
+/// `scope_ready` is true here.
+fn sandbox_gate(
+    kind: Kind,
+    mode: redclaw_sandbox::SandboxMode,
+    egress: &str,
+) -> redclaw_sandbox::PreflightOutcome {
+    if matches!(kind, Kind::Sast) {
+        return redclaw_sandbox::PreflightOutcome::Proceed;
+    }
+    let egress = egress.trim();
+    let declared = !egress.is_empty() && egress != "0";
+    // `preflight` demands egress + scope readiness regardless of mode; in Off
+    // (local dev, no isolation) there is nothing to be ready, so we let it reach
+    // the Off branch (which warns and proceeds). Only Required actually requires a
+    // declared egress control.
+    let egress_ready = matches!(mode, redclaw_sandbox::SandboxMode::Off) || declared;
+    let policy = redclaw_sandbox::NetworkPolicy::proxy_only(if declared {
+        egress
+    } else {
+        "egress-undeclared"
+    });
+    let runner = redclaw_sandbox::InProcessRunner::new(policy);
+    redclaw_sandbox::preflight(mode, &runner, egress_ready, true)
+}
+
 /// Run an engagement plan with an optional agent-red technique allow-list (empty
 /// = all) and a progress sink. `now_unix` is the run clock.
 pub async fn run_plan_with(
@@ -643,6 +676,24 @@ pub async fn run_plan_with(
     scope
         .authorize(&plan.authorization, now_unix)
         .context("run is not authorized for this scope")?;
+
+    // 1b. Safety-spine fail-safe (matrix #5): before any engagement that reaches a
+    //     target, run the sandbox preflight. With REDCLAW_SANDBOX=required (set by
+    //     the hosted runner inside its locked-down, firewall-contained Cloud Run
+    //     job) an unavailable sandbox or an undeclared egress control PAUSES the
+    //     run. There is deliberately no branch that degrades to host execution.
+    //     SAST is a local file scan with no worker egress, so it is exempt.
+    let sandbox_mode = if std::env::var("REDCLAW_SANDBOX").as_deref() == Ok("required") {
+        redclaw_sandbox::SandboxMode::Required
+    } else {
+        redclaw_sandbox::SandboxMode::Off
+    };
+    let egress = std::env::var("REDCLAW_EGRESS").unwrap_or_default();
+    if let redclaw_sandbox::PreflightOutcome::Pause(reason) =
+        sandbox_gate(plan.kind, sandbox_mode, &egress)
+    {
+        bail!("run paused by sandbox preflight: {reason}");
+    }
 
     match plan.kind {
         Kind::Sast => {
@@ -1458,6 +1509,40 @@ mod tests {
     use redclaw_scope::{
         Authorization, AuthorizationClaims, Matcher, RuleSet, ScopeSpec, signing_key_from_seed,
     };
+
+    // Safety-spine fail-safe (matrix #5), wired: with sandbox=required an
+    // undeclared egress control pauses any target-reaching run and never degrades
+    // to host; SAST (local file scan) is exempt; local dev (off) proceeds with a
+    // warning. This is the decision run_plan_with enforces before dispatch.
+    #[test]
+    fn sandbox_gate_is_fail_safe() {
+        use redclaw_sandbox::{PreflightOutcome, SandboxMode};
+        // Required + no egress proxy declared -> pause, for every target kind.
+        for kind in [Kind::Agentred, Kind::Dast, Kind::Net] {
+            assert!(
+                matches!(
+                    sandbox_gate(kind, SandboxMode::Required, ""),
+                    PreflightOutcome::Pause(_)
+                ),
+                "{kind:?} under required+no-egress must pause"
+            );
+        }
+        // Required + egress declared -> proceed (hosted in-job runner is ready).
+        assert_eq!(
+            sandbox_gate(Kind::Dast, SandboxMode::Required, "127.0.0.1:8080"),
+            PreflightOutcome::Proceed
+        );
+        // SAST is a local file scan with no worker egress: always allowed.
+        assert_eq!(
+            sandbox_gate(Kind::Sast, SandboxMode::Required, ""),
+            PreflightOutcome::Proceed
+        );
+        // Local dev (sandbox off): proceeds (preflight logs a loud warning).
+        assert_eq!(
+            sandbox_gate(Kind::Net, SandboxMode::Off, ""),
+            PreflightOutcome::Proceed
+        );
+    }
 
     #[test]
     fn technique_name_validation_accepts_known_rejects_unknown() {
