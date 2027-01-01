@@ -1584,6 +1584,7 @@ dependencies = [
  "redclaw-egress",
  "redclaw-net",
  "redclaw-report",
+ "redclaw-sandbox",
  "redclaw-sast",
  "redclaw-scope",
  "reqwest",

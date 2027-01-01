@@ -260,6 +260,16 @@ fn host_of(target: &str) -> &str {
     }
 }
 
+/// True if `ip` is an address the egress control will never dial — cloud
+/// metadata, link-local, unspecified or broadcast space. An in-scope *name* that
+/// resolves here is an SSRF attempt (metadata-token theft), not a reachable
+/// target. Exposed so an in-process DNS resolver that enforces the same scope for
+/// reqwest clients can vet the addresses it hands back exactly as this CONNECT
+/// proxy vets the addresses it dials.
+pub fn is_blocked_address(ip: IpAddr) -> bool {
+    is_never_dialable(ip)
+}
+
 #[cfg(test)]
 mod addr_tests {
     use super::is_never_dialable;
