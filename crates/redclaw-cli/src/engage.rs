@@ -1157,9 +1157,10 @@ async fn run_dast(
             // submitted; the crawl can never leave a seed's origin.
             let (inj_targets, inj_forms): (Vec<String>, Vec<redclaw_dast::crawl::DiscoveredForm>) =
                 if dp.crawl {
-                    let crawled = redclaw_dast::active::crawl_site(&aprobe, &dp.targets, 50, 2)
-                        .await
-                        .context("crawling for additional targets")?;
+                    let crawled =
+                        redclaw_dast::active::crawl_site(&aprobe, &dp.targets, 50, 2, &active_auth)
+                            .await
+                            .context("crawling for additional targets")?;
                     progress.emit(&step(
                         "dast: crawl complete".into(),
                         Some(format!(
@@ -2482,7 +2483,7 @@ mod active_integration {
     async fn crawler_discovers_same_origin_targets_over_a_real_socket() {
         let port = start_vulnerable_server();
         let seed = format!("http://127.0.0.1:{port}/crawlroot");
-        let all = redclaw_dast::active::crawl_targets(&probe(), &[seed], 50, 2)
+        let all = redclaw_dast::active::crawl_targets(&probe(), &[seed], 50, 2, &[])
             .await
             .expect("crawl ran");
         assert!(
@@ -2514,7 +2515,7 @@ mod active_integration {
         let port = start_vulnerable_server();
         let seed = format!("http://127.0.0.1:{port}/formroot");
         // Crawl discovers the GET form on the page (same-origin action).
-        let crawled = redclaw_dast::active::crawl_site(&probe(), &[seed], 50, 2)
+        let crawled = redclaw_dast::active::crawl_site(&probe(), &[seed], 50, 2, &[])
             .await
             .expect("crawl ran");
         assert!(

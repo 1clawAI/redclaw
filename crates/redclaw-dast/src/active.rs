@@ -852,7 +852,31 @@ pub struct CrawlResult {
 /// [`crate::crawl::discover_forms`] only yield URLs/actions on the page's own
 /// origin, so neither the crawl nor a later form submission can be steered off a
 /// seed's origin. A page that cannot be fetched simply contributes nothing.
+///
+/// When `auth` is non-empty every fetch carries those headers, so discovery
+/// reaches pages that are only linked from behind authentication — matching
+/// [`run_active_injection`], which injects behind the same credential. An empty
+/// `auth` preserves the unauthenticated crawl. The credential never changes
+/// which origins the crawl will touch.
 pub async fn crawl_site<P: ActiveProbe>(
+    probe: &P,
+    seeds: &[String],
+    max_pages: usize,
+    max_depth: usize,
+    auth: &[(String, String)],
+) -> Result<CrawlResult, DastError> {
+    if auth.is_empty() {
+        crawl_site_inner(probe, seeds, max_pages, max_depth).await
+    } else {
+        let authed = AuthProbe {
+            inner: probe,
+            headers: auth,
+        };
+        crawl_site_inner(&authed, seeds, max_pages, max_depth).await
+    }
+}
+
+async fn crawl_site_inner<P: ActiveProbe>(
     probe: &P,
     seeds: &[String],
     max_pages: usize,
@@ -913,8 +937,9 @@ pub async fn crawl_targets<P: ActiveProbe>(
     seeds: &[String],
     max_pages: usize,
     max_depth: usize,
+    auth: &[(String, String)],
 ) -> Result<Vec<String>, DastError> {
-    Ok(crawl_site(probe, seeds, max_pages, max_depth)
+    Ok(crawl_site(probe, seeds, max_pages, max_depth, auth)
         .await?
         .targets)
 }
@@ -1196,7 +1221,7 @@ mod tests {
             ),
         ]);
         let seeds = ["https://ex.com/".to_string()];
-        let all = crawl_targets(&m, &seeds, 50, 2).await.unwrap();
+        let all = crawl_targets(&m, &seeds, 50, 2, &[]).await.unwrap();
         assert!(all.contains(&"https://ex.com/a".to_string()));
         assert!(all.contains(&"https://ex.com/b".to_string()));
         assert!(all.contains(&"https://ex.com/c".to_string()));
@@ -1205,7 +1230,7 @@ mod tests {
             "a cross-origin link is never crawled: {all:?}"
         );
         // The page cap bounds the footprint.
-        let capped = crawl_targets(&m, &seeds, 2, 2).await.unwrap();
+        let capped = crawl_targets(&m, &seeds, 2, 2, &[]).await.unwrap();
         assert_eq!(capped.len(), 2, "max_pages caps the target set");
     }
 
@@ -1746,7 +1771,7 @@ mod tests {
             html_pages: vec![("https://t.example/", page)],
             seen: RefCell::new(Vec::new()),
         };
-        let res = crawl_site(&m, &["https://t.example/".into()], 10, 1)
+        let res = crawl_site(&m, &["https://t.example/".into()], 10, 1, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -1757,6 +1782,57 @@ mod tests {
         );
         assert_eq!(res.forms[0].action, "https://t.example/auth");
         assert_eq!(res.forms[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn authenticated_crawl_reaches_a_page_behind_login() {
+        // A mock where the dashboard (which links to /admin/settings) is served
+        // only when the request carries the session cookie; without it the
+        // fetch returns a bare login page with no same-origin links.
+        struct GatedMock;
+        impl ActiveProbe for GatedMock {
+            async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError> {
+                let authed = req
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("sid=secret"));
+                let body = if req.url.ends_with("/dashboard") {
+                    if authed {
+                        r#"<a href="/admin/settings">settings</a>"#
+                    } else {
+                        "<p>please log in</p>"
+                    }
+                } else {
+                    "<p>ok</p>"
+                };
+                Ok(ProbeResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/html".into())],
+                    body: body.into(),
+                })
+            }
+        }
+
+        let seed = vec!["https://t.example/dashboard".into()];
+
+        // Unauthenticated: the login page exposes no links, so /admin/settings
+        // is never discovered.
+        let anon = crawl_targets(&GatedMock, &seed, 10, 2, &[]).await.unwrap();
+        assert!(
+            !anon.iter().any(|u| u.contains("/admin/settings")),
+            "unauthenticated crawl must not reach the behind-login page, got {anon:?}"
+        );
+
+        // With the session credential, the crawl carries it on every fetch and
+        // discovers the page linked only from behind login.
+        let auth = vec![("cookie".into(), "sid=secret".into())];
+        let authed = crawl_targets(&GatedMock, &seed, 10, 2, &auth)
+            .await
+            .unwrap();
+        assert!(
+            authed.iter().any(|u| u.contains("/admin/settings")),
+            "authenticated crawl must reach the behind-login page, got {authed:?}"
+        );
     }
 
     #[tokio::test]
