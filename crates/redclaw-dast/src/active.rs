@@ -22,6 +22,7 @@ use crate::{DastError, DastProgress};
 use redclaw_core::model::Finding;
 use redclaw_core::{PoE, Severity};
 use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 
 /// One active request the CLI is asked to send. Read-only methods only; this
 /// module never plans a state-changing request against a live target.
@@ -113,6 +114,28 @@ const SSTI_PAYLOADS: &[(&str, &str)] = &[
     ("%7B%7B7777%2A7777%7D%7D", "{{7777*7777}}"),
     ("%24%7B7777%2A7777%7D", "${7777*7777}"),
 ];
+
+/// Time-based OS command injection. We inject a `sleep` behind several shell
+/// metacharacters; if the server pauses for about that long — reproduced on a
+/// confirmation request — a shell ran our command. Blind and side-effect-free
+/// (`sleep` changes nothing), and timing-only, so it needs no reflected output.
+const CMDI_SLEEP_SECS: u64 = 5;
+/// (url-encoded payload, the decoded form for the evidence note). Each appends a
+/// `sleep` through a different separator so one of the common shells trips.
+const CMDI_PAYLOADS: &[(&str, &str)] = &[
+    ("%3Bsleep%205", ";sleep 5"),
+    ("%7Csleep%205", "|sleep 5"),
+    ("%24%28sleep%205%29", "$(sleep 5)"),
+    ("%60sleep%205%60", "`sleep 5`"),
+];
+
+/// Decide whether an injected request's timing is the `sleep` we asked for, not
+/// an endpoint that is simply slow for everyone. The injected request must take
+/// about as long as the requested sleep *and* clearly longer than the baseline.
+fn looks_like_command_delay(baseline: Duration, injected: Duration, sleep_secs: u64) -> bool {
+    let sleep = Duration::from_secs(sleep_secs);
+    injected >= sleep.mul_f64(0.8) && injected >= baseline + sleep.mul_f64(0.6)
+}
 
 /// Database error signatures. Kept specific to real engine messages so an
 /// ordinary page that merely contains the word "error" is not flagged.
@@ -321,7 +344,10 @@ async fn active_injection_inner<P: ActiveProbe>(
             out.push(f);
         }
         for (idx, (name, _)) in pairs.iter().enumerate() {
-            // One baseline the injected responses are compared against.
+            // One baseline the injected responses are compared against. Time it
+            // too, so the time-based command-injection probe has a reference for
+            // how long an ordinary request to this endpoint takes.
+            let baseline_start = Instant::now();
             let baseline = probe
                 .send(&ProbeRequest::get(with_param(
                     &base_q,
@@ -330,6 +356,7 @@ async fn active_injection_inner<P: ActiveProbe>(
                     "rcbaseline1",
                 )))
                 .await?;
+            let baseline_elapsed = baseline_start.elapsed();
 
             if let Some(f) = sql_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await? {
                 out.push(f);
@@ -343,6 +370,11 @@ async fn active_injection_inner<P: ActiveProbe>(
                 out.push(f);
             }
             if let Some(f) = ssti_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await? {
+                out.push(f);
+            }
+            if let Some(f) =
+                cmdi_probe(probe, url, &base_q, &pairs, idx, name, baseline_elapsed).await?
+            {
                 out.push(f);
             }
             if is_redirect_param(name)
@@ -513,6 +545,63 @@ async fn ssti_probe<P: ActiveProbe>(
                          {SSTI_PRODUCT} but not the literal expression `{literal}`. \
                          This proves server-side template injection, which is often \
                          a path to remote code execution."
+                    ),
+                )),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Time-based OS command injection: inject `sleep N` behind shell separators and
+/// see whether the server pauses for about that long. A delay that tracks the
+/// injected sleep — and reproduces on a confirmation request, so a one-off slow
+/// response is not mistaken for a vulnerability — proves a shell executed our
+/// input (remote code execution). `baseline_elapsed` is how long an ordinary
+/// request to this endpoint took, the reference the delay is measured against.
+async fn cmdi_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+    base_q: &str,
+    pairs: &[(String, String)],
+    idx: usize,
+    name: &str,
+    baseline_elapsed: Duration,
+) -> Result<Option<Finding>, DastError> {
+    for (encoded, literal) in CMDI_PAYLOADS {
+        let req = ProbeRequest::get(with_param(base_q, pairs, idx, encoded));
+        let start = Instant::now();
+        let _ = probe.send(&req).await?;
+        let injected = start.elapsed();
+        if !looks_like_command_delay(baseline_elapsed, injected, CMDI_SLEEP_SECS) {
+            continue;
+        }
+        // Confirm once: a single slow response could be noise; a second request
+        // that is slow in the same way is the signal.
+        let confirm_start = Instant::now();
+        let resp = probe.send(&req).await?;
+        let confirm = confirm_start.elapsed();
+        if looks_like_command_delay(baseline_elapsed, confirm, CMDI_SLEEP_SECS) {
+            return Ok(Some(
+                Finding::new(
+                    fp("command-injection", url, name),
+                    format!("command-injection: time-based OS command injection via `{name}`"),
+                    "web-injection",
+                    PoE::Proven,
+                    Severity::Critical,
+                )
+                .with_detail(evidence(
+                    &req,
+                    &resp,
+                    &format!(
+                        "Injecting `{literal}` via `{name}` made the server pause \
+                         ~{:.1}s (confirmed ~{:.1}s), against a ~{:.1}s baseline. A \
+                         delay that tracks the injected `sleep`, reproduced on a \
+                         second request, proves a shell executed attacker input — \
+                         remote code execution.",
+                        injected.as_secs_f64(),
+                        confirm.as_secs_f64(),
+                        baseline_elapsed.as_secs_f64(),
                     ),
                 )),
             ));
@@ -1243,6 +1332,37 @@ mod tests {
         .await
         .unwrap();
         assert!(f.iter().all(|x| !x.title.contains("ssti")));
+    }
+
+    #[test]
+    fn command_delay_needs_a_sleep_sized_gap_over_baseline() {
+        let ms = Duration::from_millis;
+        // A clear 5s sleep over a fast baseline: command injection.
+        assert!(looks_like_command_delay(ms(80), ms(5_050), 5));
+        // A uniformly slow endpoint (~5s baseline, ~5s injected): not injection,
+        // because the injected request is not meaningfully slower than baseline.
+        assert!(!looks_like_command_delay(ms(4_900), ms(5_050), 5));
+        // Too short to be the sleep we asked for.
+        assert!(!looks_like_command_delay(ms(50), ms(900), 5));
+        // Right at the edges: >=80% of sleep AND >= baseline + 60% of sleep.
+        assert!(looks_like_command_delay(ms(0), ms(4_000), 5));
+        assert!(!looks_like_command_delay(ms(1_500), ms(4_000), 5));
+    }
+
+    #[tokio::test]
+    async fn fast_responses_are_not_command_injection() {
+        // Every response returns immediately (Mock default) → no delay signal,
+        // so the time-based probe must not fire. Deterministic, no real sleep.
+        let m = Mock::new(vec![]);
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/p?q=1".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
+        assert!(f.iter().all(|x| !x.title.contains("command-injection")));
     }
 
     #[tokio::test]
