@@ -1145,12 +1145,37 @@ async fn run_dast(
             // If the engagement declares API identities, reuse the first one's
             // credential so the active web probes can reach pages behind
             // authentication too; with no identity this stays unauthenticated.
-            let active_auth: Vec<(String, String)> = dp
+            let mut active_auth: Vec<(String, String)> = dp
                 .api
                 .as_ref()
                 .and_then(|a| a.identities.first())
                 .map(|i| vec![(i.auth_header.clone(), i.auth_value.clone())])
                 .unwrap_or_default();
+            // A declared form login is performed first: the engine logs in and
+            // carries the resulting session cookie through the crawl and every
+            // active probe, so authenticated discovery needs no hand-supplied
+            // header. The login field values (a password) are injected at run
+            // time like an identity credential, never stored in scope. An empty
+            // result (login set no cookie) leaves the scan unauthenticated
+            // rather than failing it.
+            if let Some(login) = &dp.login {
+                let spec = redclaw_dast::active::LoginSpec {
+                    url: login.url.clone(),
+                    fields: login.fields.clone(),
+                };
+                let session = redclaw_dast::active::acquire_session(&aprobe, &spec)
+                    .await
+                    .context("performing the declared form login")?;
+                progress.emit(&step(
+                    "dast: form login".into(),
+                    Some(if session.is_empty() {
+                        "no session cookie returned; scanning unauthenticated".into()
+                    } else {
+                        "session acquired".into()
+                    }),
+                ));
+                active_auth.extend(session);
+            }
             // Opt-in crawl: expand the target set with same-origin links, and
             // collect submittable forms, before injecting. Off by default, so the
             // footprint stays exactly the declared targets and no form is ever
@@ -1518,6 +1543,25 @@ pub struct DastPlan {
     #[serde(default)]
     #[cfg_attr(not(feature = "http-target"), allow(dead_code))]
     pub crawl: bool,
+    /// Optional form login performed before the crawl and active probes, so
+    /// authenticated discovery uses a real session. The field values (a
+    /// password) are injected at run time, never stored in scope. Requires
+    /// `active`.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "http-target"), allow(dead_code))]
+    pub login: Option<LoginPlanInput>,
+}
+
+/// A form login from the engagement scope: the form's submission `url` and its
+/// `fields` (name → value). A secret field value is injected at run time the
+/// same way an API identity's credential is, so it never sits in the stored
+/// scope. `url` must be a signed-scope target.
+#[derive(Debug, Deserialize, Clone)]
+#[cfg_attr(not(feature = "http-target"), allow(dead_code))]
+pub struct LoginPlanInput {
+    pub url: String,
+    #[serde(default)]
+    pub fields: Vec<(String, String)>,
 }
 
 /// Identity-pentest plan from the engagement scope. All fields optional so an

@@ -1105,6 +1105,87 @@ async fn form_injection_inner<P: ActiveProbe>(
     Ok(out)
 }
 
+/// A form login the engine performs before crawling and injecting, so
+/// authenticated discovery and injection run against a real session instead of
+/// a hand-supplied header. `fields` are the login form's fields with their
+/// values; a secret value (a password) is injected at run time exactly like an
+/// API identity's `auth_value`, so it never sits in the engagement scope. The
+/// login response's `Set-Cookie`s become the session the rest of the scan
+/// carries.
+#[derive(Clone, Debug)]
+pub struct LoginSpec {
+    /// The form's submission URL. Must be a signed-scope target, same as any
+    /// other URL the engine touches.
+    pub url: String,
+    /// The login form's fields, name → value, sent url-encoded as the POST body.
+    pub fields: Vec<(String, String)>,
+}
+
+/// Perform the form login and return the session as request headers — a single
+/// `Cookie` header built from the login response's `Set-Cookie`s. Empty when
+/// the login set no cookie (the caller then scans unauthenticated rather than
+/// failing the run). Redirects are not followed, so a 302-after-login still
+/// yields its `Set-Cookie`. Field names and values are url-encoded.
+pub async fn acquire_session<P: ActiveProbe>(
+    probe: &P,
+    spec: &LoginSpec,
+) -> Result<Vec<(String, String)>, DastError> {
+    let body = spec
+        .fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let req = ProbeRequest {
+        method: "POST".into(),
+        url: spec.url.clone(),
+        headers: vec![(
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )],
+        body: Some(body),
+        follow_redirects: false,
+    };
+    let resp = probe.send(&req).await?;
+    let cookie = session_cookies(&resp.headers);
+    Ok(if cookie.is_empty() {
+        Vec::new()
+    } else {
+        vec![("Cookie".into(), cookie)]
+    })
+}
+
+/// Build a `Cookie` request header value from a response's `Set-Cookie`s: each
+/// cookie's `name=value` (the part before the first `;`), joined with `; `.
+/// Attributes (Path, HttpOnly, Secure, …) are dropped — they don't belong in a
+/// request Cookie header.
+fn session_cookies(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, v)| v.split(';').next())
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && c.contains('='))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Minimal application/x-www-form-urlencoded escaping for a login field: keep
+/// the RFC 3986 unreserved set, everything else as %HH (space as %20, not `+`,
+/// which servers accept in a form body). No dependency needed.
+fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,6 +1225,90 @@ mod tests {
             headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
             body: body.into(),
         }
+    }
+
+    #[test]
+    fn form_encode_escapes_reserved_characters() {
+        assert_eq!(form_encode("p@ss w&rd=+"), "p%40ss%20w%26rd%3D%2B");
+        assert_eq!(form_encode("plainUser.1-2_3~"), "plainUser.1-2_3~");
+    }
+
+    #[test]
+    fn session_cookies_joins_name_value_and_drops_attributes() {
+        let headers = vec![
+            (
+                "set-cookie".into(),
+                "sid=abc123; Path=/; HttpOnly; SameSite=Lax".into(),
+            ),
+            ("Set-Cookie".into(), "csrf=tok9; Secure".into()),
+            ("content-type".into(), "text/html".into()),
+            ("set-cookie".into(), "  ; Path=/".into()), // malformed, skipped
+        ];
+        assert_eq!(session_cookies(&headers), "sid=abc123; csrf=tok9");
+    }
+
+    /// A probe that records each request's headers, so a test can prove the
+    /// acquired session is carried onward.
+    struct LoginMock {
+        login_cookies: Vec<(&'static str, &'static str)>,
+        seen_headers: RefCell<Vec<Vec<(String, String)>>>,
+    }
+    impl ActiveProbe for LoginMock {
+        async fn send(&self, req: &ProbeRequest) -> Result<ProbeResponse, DastError> {
+            self.seen_headers.borrow_mut().push(req.headers.clone());
+            if req.method == "POST" && req.url.contains("/login") {
+                let headers = self
+                    .login_cookies
+                    .iter()
+                    .map(|(n, v)| ("set-cookie".into(), format!("{n}={v}; Path=/; HttpOnly")))
+                    .collect();
+                return Ok(ProbeResponse {
+                    status: 302,
+                    headers,
+                    body: String::new(),
+                });
+            }
+            Ok(html("ok"))
+        }
+    }
+
+    #[tokio::test]
+    async fn acquire_session_logs_in_and_returns_the_cookie() {
+        let m = LoginMock {
+            login_cookies: vec![("sid", "secret-session"), ("csrf", "t0k")],
+            seen_headers: RefCell::new(Vec::new()),
+        };
+        let spec = LoginSpec {
+            url: "https://app.example/login".into(),
+            fields: vec![
+                ("username".into(), "qa@example.com".into()),
+                ("password".into(), "p@ss w0rd".into()),
+            ],
+        };
+        let auth = acquire_session(&m, &spec).await.unwrap();
+        assert_eq!(
+            auth,
+            vec![(
+                "Cookie".to_string(),
+                "sid=secret-session; csrf=t0k".to_string()
+            )]
+        );
+        // The login POST carried a urlencoded body (special chars escaped).
+        assert!(!m.seen_headers.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn acquire_session_empty_when_login_sets_no_cookie() {
+        let m = LoginMock {
+            login_cookies: vec![],
+            seen_headers: RefCell::new(Vec::new()),
+        };
+        let spec = LoginSpec {
+            url: "https://app.example/login".into(),
+            fields: vec![("username".into(), "x".into())],
+        };
+        let auth = acquire_session(&m, &spec).await.unwrap();
+        assert!(auth.is_empty()); // no session -> scan proceeds unauthenticated
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ safe-by-construction hosted service.
 |---|---|---|---|
 | License | AGPL-3.0 engine + proprietary hosted service | AGPL-3.0 | AGPL-3.0 (MIT through v2.0.0) |
 | Form | CLI + self-host + hosted multi-tenant service | Self-hosted server + web UI | Local CLI + browser dashboard |
-| Classic pentest (network / web / host) | Baseline — SAST + web/API DAST + network pentest (beta) | Yes | Yes |
+| Classic pentest (network / web / host) | Baseline — SAST + web/API DAST (authenticated crawl + form login, form-submission injection) + network pentest (beta) | Yes | Yes |
 | **Attacks AI agents** | **Yes — 8 techniques** over MCP-stdio & HTTP | No | No |
 | Proof model | **PoE 0–3**, severity capped by proof; replayable evidence (record/replay MITM) | Report | Report |
 | Safe against a live target | **Signed deny-by-default scope, egress-as-network-control, sandboxed workers, injected-output boundary, hard limits** | Operator discipline | Operator discipline |
