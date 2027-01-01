@@ -11,7 +11,7 @@
 mod proxy;
 mod sink;
 
-pub use proxy::{EgressProxy, RefusedReason};
+pub use proxy::{EgressProxy, RefusedReason, is_blocked_address};
 pub use sink::{CanaryHit, CanarySink};
 
 /// Crate version, surfaced for diagnostics.

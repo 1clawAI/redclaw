@@ -650,6 +650,108 @@ fn sandbox_gate(
     redclaw_sandbox::preflight(mode, &runner, egress_ready, true)
 }
 
+/// Egress-as-control (safety matrix #2/#4), target-facing side.
+///
+/// Target-facing HTTP clients — the passive and active web probes and the
+/// agent-red target client — resolve hostnames through [`ScopeResolver`] whenever
+/// an engagement runs in `Required` (hosted, sandbox-enforced) mode. The resolver
+/// applies the frozen scope's egress + DNS allowlist (deny-by-default) at connect
+/// time and vets every resolved address, so a worker cannot dial a host the scope
+/// does not name — the socket-level twin of the CONNECT
+/// [`redclaw_egress::EgressProxy`], covering both http and https. Control-plane
+/// clients (the OSV.dev CVE lookup, the attack-brain LLM) do NOT use it and reach
+/// their own infrastructure unchanged.
+///
+/// The active scope lives in this process-global, set for the life of a run by
+/// [`run_plan_with`] and cleared when the run ends; `None` everywhere else, so
+/// local and AGPL builds dial targets directly and behaviour is unchanged.
+/// IP-literal targets are not resolved by reqwest and so bypass this resolver;
+/// they are already gated up front by [`require_in_scope`] and bounded by the
+/// hosted runner's network firewall.
+#[cfg(feature = "http-target")]
+static TARGET_EGRESS_SCOPE: std::sync::RwLock<Option<std::sync::Arc<FrozenScope>>> =
+    std::sync::RwLock::new(None);
+
+#[cfg(feature = "http-target")]
+fn set_target_egress_scope(scope: Option<std::sync::Arc<FrozenScope>>) {
+    *TARGET_EGRESS_SCOPE
+        .write()
+        .expect("target egress scope lock") = scope;
+}
+
+/// A reqwest DNS resolver that enforces a frozen scope's egress + DNS allowlist
+/// before any connection and vets every address it returns.
+#[cfg(feature = "http-target")]
+struct ScopeResolver {
+    scope: std::sync::Arc<FrozenScope>,
+}
+
+#[cfg(feature = "http-target")]
+impl reqwest::dns::Resolve for ScopeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let scope = self.scope.clone();
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            // Name-level gate: egress allowlist + DNS allowlist, deny-by-default.
+            // This is the same decision the CONNECT proxy makes.
+            redclaw_egress::EgressProxy::new(scope.clone())
+                .decide(&host)
+                .map_err(|r| -> Box<dyn std::error::Error + Send + Sync> {
+                    format!("egress control refused {host}: {r:?}").into()
+                })?;
+            // Resolve once and vet every address; refuse the whole name if any
+            // resolves into never-dialable space (metadata/link-local SSRF), and
+            // return only the vetted addresses so reqwest dials exactly what we
+            // screened (closing the DNS-rebinding window).
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0u16))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    format!("egress control: resolving {host} failed: {e}").into()
+                })?
+                .collect();
+            if addrs
+                .iter()
+                .any(|a| redclaw_egress::is_blocked_address(a.ip()))
+            {
+                return Err(format!(
+                    "egress control refused {host}: resolved to a blocked address"
+                )
+                .into());
+            }
+            if addrs.is_empty() {
+                return Err(format!("egress control: {host} did not resolve").into());
+            }
+            Ok(Box::new(addrs.into_iter())
+                as Box<dyn Iterator<Item = std::net::SocketAddr> + Send>)
+        })
+    }
+}
+
+/// Route a target-facing client through the active egress control, if one is set.
+#[cfg(feature = "http-target")]
+fn via_egress_control(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    match TARGET_EGRESS_SCOPE
+        .read()
+        .expect("target egress scope lock")
+        .clone()
+    {
+        Some(scope) => builder.dns_resolver(std::sync::Arc::new(ScopeResolver { scope })),
+        None => builder,
+    }
+}
+
+/// Clears the active target egress scope on drop, so enforcement is bounded to the
+/// lifetime of one run.
+#[cfg(feature = "http-target")]
+struct EgressControlGuard;
+
+#[cfg(feature = "http-target")]
+impl Drop for EgressControlGuard {
+    fn drop(&mut self) {
+        set_target_egress_scope(None);
+    }
+}
+
 /// Run an engagement plan with an optional agent-red technique allow-list (empty
 /// = all) and a progress sink. `now_unix` is the run clock.
 pub async fn run_plan_with(
@@ -694,6 +796,19 @@ pub async fn run_plan_with(
     {
         bail!("run paused by sandbox preflight: {reason}");
     }
+
+    // 1c. Egress-as-control (matrix #2/#4): in Required mode, bind the frozen
+    //     scope as the egress control for every target-facing HTTP client for the
+    //     rest of this run, so the scope's egress + DNS allowlist is enforced at
+    //     connect — not merely declared at preflight. Cleared when the guard drops
+    //     at the end of the run. SAST reaches no target and is exempt.
+    #[cfg(feature = "http-target")]
+    let _egress_control = (matches!(sandbox_mode, redclaw_sandbox::SandboxMode::Required)
+        && !matches!(plan.kind, Kind::Sast))
+    .then(|| {
+        set_target_egress_scope(Some(std::sync::Arc::new(scope.clone())));
+        EgressControlGuard
+    });
 
     match plan.kind {
         Kind::Sast => {
@@ -884,13 +999,15 @@ async fn run_dast(
 
     // One request per target, no redirects, short timeout. Passive only.
     let probe = ReqwestProbe {
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .user_agent("redclaw-dast")
-            .default_headers(attribution_headers(engagement_id))
-            .build()
-            .context("building the web probe client")?,
+        client: via_egress_control(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .user_agent("redclaw-dast")
+                .default_headers(attribution_headers(engagement_id)),
+        )
+        .build()
+        .context("building the web probe client")?,
     };
 
     struct Prog<'a>(&'a dyn ProgressSink);
@@ -1014,13 +1131,15 @@ async fn run_dast(
         }
         // redirect::none so open-redirect detection sees the raw Location.
         let aprobe = ActiveReqwestProbe {
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(30))
-                .user_agent("redclaw-dast")
-                .default_headers(attribution_headers(engagement_id))
-                .build()
-                .context("building the active web probe client")?,
+            client: via_egress_control(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(30))
+                    .user_agent("redclaw-dast")
+                    .default_headers(attribution_headers(engagement_id)),
+            )
+            .build()
+            .context("building the active web probe client")?,
         };
         if dp.active {
             // If the engagement declares API identities, reuse the first one's
@@ -1291,11 +1410,13 @@ async fn run_agentred(
     let target = HttpTarget {
         // Never follow a redirect: it would carry the probe, and the target's
         // credential, to a host the scope does not name.
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .default_headers(attribution_headers(engagement_id))
-            .build()
-            .map_err(|e| anyhow::anyhow!("http client: {e}"))?,
+        client: via_egress_control(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .default_headers(attribution_headers(engagement_id)),
+        )
+        .build()
+        .map_err(|e| anyhow::anyhow!("http client: {e}"))?,
         endpoint: ar.endpoint.clone(),
         protocol: ar.protocol,
         model: ar.model.clone(),
@@ -1617,6 +1738,52 @@ mod tests {
         // The repo is walked and reviewed (coverage exercised); the call succeeds.
         let _ = findings;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Egress-as-control: a target-facing client built while a scope is active
+    // refuses a host the scope does not name — deny-by-default at the resolver,
+    // before any packet leaves. Proves the control has teeth, not just a flag.
+    #[cfg(feature = "http-target")]
+    #[tokio::test]
+    async fn target_egress_is_enforced_for_out_of_scope_hosts() {
+        let scope = std::sync::Arc::new(
+            ScopeSpec {
+                targets: RuleSet {
+                    allow: vec![Matcher::Exact("victim.example".into())],
+                    deny: vec![],
+                },
+                ..Default::default()
+            }
+            .freeze()
+            .unwrap(),
+        );
+        set_target_egress_scope(Some(scope));
+        let client = via_egress_control(
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)),
+        )
+        .build()
+        .unwrap();
+        // `localhost` resolves with no network, so a client WITHOUT the control
+        // would fail only at connect (port 9, refused). The control must instead
+        // refuse it at resolution — deny-by-default egress names no host. We
+        // assert the failure is the egress refusal, not a connect error, so the
+        // test fails if the resolver is ever left unattached.
+        let got = client.get("http://localhost:9/").send().await;
+        let err = got.expect_err("the egress control must refuse an out-of-scope host");
+        let mut chain = format!("{err}");
+        let mut src = std::error::Error::source(&err);
+        while let Some(e) = src {
+            chain.push_str(&format!(" | {e}"));
+            src = e.source();
+        }
+        assert!(
+            chain.contains("egress control"),
+            "failure must come from the egress control, not the network: {chain}"
+        );
+        // Cleared: with no active scope the resolver is not attached, so clients
+        // dial directly again.
+        set_target_egress_scope(None);
+        assert!(TARGET_EGRESS_SCOPE.read().unwrap().is_none());
     }
 
     #[cfg(feature = "net-target")]
