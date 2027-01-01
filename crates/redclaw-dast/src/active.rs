@@ -342,9 +342,7 @@ async fn active_injection_inner<P: ActiveProbe>(
             if let Some(f) = xss_probe(probe, url, &base_q, &pairs, idx, name).await? {
                 out.push(f);
             }
-            if let Some(f) =
-                ssti_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await?
-            {
+            if let Some(f) = ssti_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await? {
                 out.push(f);
             }
             if is_redirect_param(name)
