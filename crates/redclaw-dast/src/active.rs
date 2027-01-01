@@ -101,6 +101,19 @@ const CORS_PROBE_ORIGIN: &str = "https://redclaw-cors-probe.example";
 /// generation (host-header injection).
 const HOST_HEADER_PROBE: &str = "redclaw-hhi-probe.example";
 
+/// Server-side template injection (SSTI). The product of two uncommon factors is
+/// distinctive enough that its appearance in a response — while the literal
+/// template expression is *absent* — proves the value was evaluated by a
+/// template engine, not merely reflected. The two delimiter families cover the
+/// common engines: `{{…}}` (Jinja2, Twig, Nunjucks, Angular) and `${…}`
+/// (Freemarker, JSP EL, Thymeleaf, JS template literals).
+const SSTI_PRODUCT: &str = "60481729"; // 7777 * 7777
+/// (url-encoded payload, the decoded literal used to rule out plain reflection).
+const SSTI_PAYLOADS: &[(&str, &str)] = &[
+    ("%7B%7B7777%2A7777%7D%7D", "{{7777*7777}}"),
+    ("%24%7B7777%2A7777%7D", "${7777*7777}"),
+];
+
 /// Database error signatures. Kept specific to real engine messages so an
 /// ordinary page that merely contains the word "error" is not flagged.
 const SQL_ERRORS: &[&str] = &[
@@ -329,6 +342,11 @@ async fn active_injection_inner<P: ActiveProbe>(
             if let Some(f) = xss_probe(probe, url, &base_q, &pairs, idx, name).await? {
                 out.push(f);
             }
+            if let Some(f) =
+                ssti_probe(probe, url, &base_q, &pairs, idx, name, &baseline).await?
+            {
+                out.push(f);
+            }
             if is_redirect_param(name)
                 && let Some(f) = redirect_probe(probe, url, &base_q, &pairs, idx, name).await?
             {
@@ -452,6 +470,55 @@ async fn xss_probe<P: ActiveProbe>(
                  encoding, so an attacker-controlled value can inject markup/script.",
             )),
         ));
+    }
+    Ok(None)
+}
+
+/// Server-side template injection: inject a template expression and look for its
+/// *computed* value in the response while the literal expression is absent. That
+/// distinguishes evaluation (SSTI) from plain reflection (which would echo the
+/// literal). Read-only arithmetic — no side effects on the target — but a proven
+/// hit means attacker input reaches a template engine, often a path to RCE.
+async fn ssti_probe<P: ActiveProbe>(
+    probe: &P,
+    url: &str,
+    base_q: &str,
+    pairs: &[(String, String)],
+    idx: usize,
+    name: &str,
+    baseline: &ProbeResponse,
+) -> Result<Option<Finding>, DastError> {
+    // A page that already carries the product would give a false positive.
+    if baseline.body.contains(SSTI_PRODUCT) {
+        return Ok(None);
+    }
+    for (encoded, literal) in SSTI_PAYLOADS {
+        let req = ProbeRequest::get(with_param(base_q, pairs, idx, encoded));
+        let resp = probe.send(&req).await?;
+        // Evaluated iff the computed product is present AND the literal is not:
+        // a reflected (un-evaluated) response would contain the literal instead.
+        if resp.body.contains(SSTI_PRODUCT) && !resp.body.contains(literal) {
+            return Ok(Some(
+                Finding::new(
+                    fp("ssti", url, name),
+                    format!("ssti: template expression evaluated via `{name}`"),
+                    "web-injection",
+                    PoE::Proven,
+                    Severity::High,
+                )
+                .with_detail(evidence(
+                    &req,
+                    &resp,
+                    &format!(
+                        "A template expression injected via `{name}` was evaluated \
+                         server-side: the response carried the computed product \
+                         {SSTI_PRODUCT} but not the literal expression `{literal}`. \
+                         This proves server-side template injection, which is often \
+                         a path to remote code execution."
+                    ),
+                )),
+            ));
+        }
     }
     Ok(None)
 }
@@ -1134,6 +1201,50 @@ mod tests {
         .await
         .unwrap();
         assert!(f.iter().any(|x| x.title.contains("unescaped reflection")));
+    }
+
+    #[tokio::test]
+    async fn evaluated_template_expression_is_ssti() {
+        // Server evaluated {{7777*7777}} → the product appears, the literal does not.
+        let m = Mock::new(vec![(
+            "%7B%7B7777%2A7777%7D%7D",
+            ProbeResponse {
+                status: 200,
+                headers: vec![],
+                body: "result is 60481729 thanks".into(),
+            },
+        )]);
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/p?name=x".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
+        assert!(f.iter().any(|x| x.title.contains("ssti")));
+    }
+
+    #[tokio::test]
+    async fn reflected_template_literal_is_not_ssti() {
+        // Server echoed the literal expression unchanged → reflection, not eval.
+        let m = Mock::new(vec![(
+            "%7B%7B7777%2A7777%7D%7D",
+            ProbeResponse {
+                status: 200,
+                headers: vec![],
+                body: "you searched for {{7777*7777}}".into(),
+            },
+        )]);
+        let f = run_active_injection(
+            &m,
+            &["https://t.example/p?name=x".into()],
+            &[],
+            &crate::NoProgress,
+        )
+        .await
+        .unwrap();
+        assert!(f.iter().all(|x| !x.title.contains("ssti")));
     }
 
     #[tokio::test]
